@@ -124,6 +124,8 @@ namespace BarebonesVR {
 	extern int diagSkipShieldModelSwap;  // 1 = do not apply the shield mesh to the main-hand proxy
 	extern int diagSkip2HModelSwap;      // 1 = do not apply the original 2H weapon mesh to the proxy
 
+	// When 1 (default), disable moreHUD while our 2H proxy system is active (FalseEdgeVR absent).
+	extern int disableMoreHud;
 
 	void loadConfig();
 	

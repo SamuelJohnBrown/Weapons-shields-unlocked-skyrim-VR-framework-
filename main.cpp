@@ -9,6 +9,8 @@
 #include "config.h"
 #include "ShieldMainHandLog.h"
 #include "2hWeaponsEitherHand.h"
+#include "MoreHudCompatibility.h"
+#include "swapdropandholdreduxinterface001.h"
 
 #include "skse64_common/BranchTrampoline.h"
 
@@ -25,6 +27,9 @@ namespace BarebonesVR
 	extern const PluginInfo* (*g_getPluginInfo)(const char* name);
 
 	static SKSEVRInterface* g_vrInterface = nullptr;
+
+	// Swap Drop & Hold Redux mod-support API (optional dependency; nullptr when not loaded).
+	static SwapDropAndHoldReduxAPI::ISwapDropAndHoldReduxInterface001* g_swapDropApi = nullptr;
 
 	#pragma comment(lib, "Ws2_32.lib")
 
@@ -119,6 +124,21 @@ namespace BarebonesVR
 		}
 
 		//Listener for SKSE Messages
+		static void TryConnectSwapDropApi()
+		{
+			if (g_swapDropApi)
+			{
+				return;
+			}
+
+			g_swapDropApi = SwapDropAndHoldReduxAPI::GetSwapDropAndHoldReduxInterface001(g_pluginHandle, g_messaging);
+			if (g_swapDropApi)
+			{
+				_MESSAGE("Got Swap Drop & Hold Redux interface. Buildnumber: %u", g_swapDropApi->GetBuildNumber());
+				BarebonesVR::RegisterSwapDropAndHold2HLogging(g_swapDropApi);
+			}
+		}
+
 		void OnSKSEMessage(SKSEMessagingInterface::Message* msg)
 		{
 			if (msg)
@@ -128,7 +148,14 @@ namespace BarebonesVR
 
 				}
 				else if (msg->type == SKSEMessagingInterface::kMessage_InputLoaded)
+				{
+					TryConnectSwapDropApi();
+					if (!g_swapDropApi)
+					{
+						_MESSAGE("Swap Drop & Hold Redux not loaded - optional integration disabled.");
+					}
 					SetupReceptors();
+				}
 				else if (msg->type == SKSEMessagingInterface::kMessage_DataLoaded)
 				{
 					BarebonesVR::loadConfig();
@@ -172,6 +199,8 @@ namespace BarebonesVR
 						LOG_INFO("Using legacy SKSE trampoline creation.");
 					}
 
+					BarebonesVR::HandleMoreHudCompatibilityLate();
+
 					BarebonesVR::GameLoad();
 					BarebonesVR::StartMod();
 
@@ -180,14 +209,17 @@ namespace BarebonesVR
 				}
 				else if (msg->type == SKSEMessagingInterface::kMessage_PostPostLoad)
 				{
+					// NOTE: this block runs at PostPostLoad, BEFORE loadConfig() (DataLoaded), so the
+					// INI-gated LOG_INFO level is still 0 here and would swallow these lines. Use
+					// _MESSAGE so the interface fetch results always reach the log.
 					higgsInterface = HiggsPluginAPI::GetHiggsInterface001(g_pluginHandle, g_messaging);
 					if (higgsInterface)
 					{
-						LOG_INFO("Got HIGGS interface. Buildnumber: %d", higgsInterface->GetBuildNumber());
+						_MESSAGE("Got HIGGS interface. Buildnumber: %d", higgsInterface->GetBuildNumber());
 					}
 					else
 					{
-						LOG_ERR("Did not get HIGGS interface");
+						_MESSAGE("Did not get HIGGS interface");
 					}
 
 					vrikInterface = vrikPluginApi::getVrikInterface001(g_pluginHandle, g_messaging);
@@ -198,7 +230,7 @@ namespace BarebonesVR
 						{
 							ShowErrorBoxAndTerminate("[CRITICAL] VRIK's older versions are not compatible with Immersive Crossbow Reload VR. Make sure you have VRIK version 0.8.4 or higher, preferably the latest.");
 						}
-						LOG_INFO("Got VRIK interface. Buildnumber: %d", vrikBuildNumber);
+						_MESSAGE("Got VRIK interface. Buildnumber: %d", vrikBuildNumber);
 
 						// We provide our own shoulder holsters when FalseEdgeVR is absent; disable VRIK's
 						// slots 11 & 12 live. (Re-applied on every game load below, since VRIK restores
@@ -214,18 +246,20 @@ namespace BarebonesVR
 					}
 					else
 					{
-						LOG_ERR("Did not get VRIK interface");
+						_MESSAGE("Did not get VRIK interface");
 					}
 
 					skyrimVRESLInterface = SkyrimVRESLPluginAPI::GetSkyrimVRESLInterface001(g_pluginHandle, g_messaging);
 					if (skyrimVRESLInterface)
 					{
-						LOG_INFO("Got SkyrimVRESL interface");
+						_MESSAGE("Got SkyrimVRESL interface");
 					}
 					else
 					{
-						LOG_ERR("Did not get SkyrimVRESL interface");
+						_MESSAGE("Did not get SkyrimVRESL interface");
 					}
+
+					TryConnectSwapDropApi();
 
 					BarebonesVR::RegisterShieldMainHandLogCallbacks(g_pluginHandle, g_messaging);
 
@@ -252,6 +286,9 @@ namespace BarebonesVR
 		bool SKSEPlugin_Load(const SKSEInterface* skse) {	// Called by SKSE to load this plugin
 
 			g_getPluginInfo = skse->GetPluginInfo;
+
+			BarebonesVR::loadConfig();
+			BarebonesVR::HandleMoreHudCompatibilityEarly();
 
 			g_task = (SKSETaskInterface*)skse->QueryInterface(kInterface_Task);
 

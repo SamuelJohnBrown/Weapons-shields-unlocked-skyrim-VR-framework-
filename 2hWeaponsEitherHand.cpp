@@ -5,6 +5,7 @@
 #include "ShoulderHolster.h"
 #include "WeaponThrowDetect.h"
 #include "config.h"
+#include "swapdropandholdreduxinterface001.h"
 
 #include "skse64/GameData.h"
 #include "skse64/GameEvents.h"
@@ -18,6 +19,8 @@
 #include "skse64/GameVR.h"
 #include "skse64/NiNodes.h"
 #include "skse64/NiObjects.h"
+#include "skse64/Hooks_Gameplay.h"
+#include "skse64/PapyrusActor.h"
 #include "skse64/PapyrusVM.h"
 #include "skse64/PluginAPI.h"
 
@@ -102,6 +105,191 @@ namespace BarebonesVR
 		// in frames and re-queued one-per-frame so it never blocks/freezes the game thread.
 		constexpr int kConvertSettleFrames = 90;
 
+		// Frames to wait AFTER issuing a pre-removal UnequipItem for a still-worn item before removing
+		// it from inventory. UnequipItem goes through the engine's deferred equip queue, so the worn
+		// flag does NOT clear on the frame we call it - removing the item on that same frame frees an
+		// ExtraDataList the equip/biped job thread is still reading (use-after-free CTD on the
+		// Job_Particles/BSJobs thread, confirmed by crash log: removal logged with worn=1 followed by
+		// an access violation in the equip pipeline).
+		constexpr int kWornClearWaitFrames = 30;
+
+		// After a Swap Drop grab, moreHUD can keep reading the grabbed world ref while correlating it
+		// with the player's inventory entry for the same base form. Soft-hiding (countDelta=0) during
+		// that window leaves moreHUD with a null inventory snapshot (RBX=0 CTD). Wait for crosshair to
+		// leave the grabbed ref / base form before hiding the original.
+		constexpr int kCrosshairClearMaxWaitFrames = 300;
+
+		// Set by the SDHR grab intercept when a world ref is grabbed; consumed by ScheduleConvertInventory.
+		UInt32 s_swapDropPendingGrabRefId = 0;
+
+		// After an SDHR trigger-hold drop of a 2H proxy, map the world drop back to the original weapon
+		// so a later grab can run the proxy pipeline. Cleared once consumed (or superseded).
+		UInt32 s_swapDropDroppedRefId = 0;
+		UInt32 s_swapDropDroppedProxyFormId = 0;
+		UInt32 s_swapDropDroppedOriginalFormId = 0;
+
+		void ClearSwapDropDroppedMapping()
+		{
+			s_swapDropDroppedRefId = 0;
+			s_swapDropDroppedProxyFormId = 0;
+			s_swapDropDroppedOriginalFormId = 0;
+		}
+
+		// SDHR skips ScheduleWeaponDrawMaintenance when our grab intercept returns true. Keep the weapon
+		// drawn during the multi-step 2H proxy grab-equip pipeline (original equip -> proxy swap -> convert).
+		bool s_swapDropGrabDrawMaintenance = false;
+		bool s_swapDropGrabHadWorldRef = false;
+		int s_grabEquip2HDrawMaintenanceFrames = 0;
+
+		// Initial burst covers original equip + unequip; extended when the proxy lands and through convert.
+		constexpr int kGrabEquip2HDrawMaintenanceInitialFrames = 60;
+		constexpr int kGrabEquip2HDrawMaintenanceTailFrames = 30;
+
+		void EnsurePlayerWeaponDrawn(PlayerCharacter* player)
+		{
+			if (!player)
+			{
+				return;
+			}
+
+			if (!player->actorState.IsWeaponDrawn())
+			{
+				player->DrawSheatheWeapon(true);
+			}
+
+			papyrusActor::QueueNiNodeUpdate(player);
+		}
+
+		bool ShouldAllowGrabEquip2HDrawMaintenance(PlayerCharacter* player)
+		{
+			if (!player)
+			{
+				return false;
+			}
+
+			const UInt32 movementFlags = player->actorState.flags04;
+			if (movementFlags & ActorState::kState_Sneaking)
+			{
+				return false;
+			}
+
+			if (movementFlags & ActorState::kState_Swimming)
+			{
+				return false;
+			}
+
+			return true;
+		}
+
+		void ScheduleGrabEquip2HDrawMaintenance(int frames)
+		{
+			if (frames <= 0)
+			{
+				return;
+			}
+
+			if (frames > s_grabEquip2HDrawMaintenanceFrames)
+			{
+				s_grabEquip2HDrawMaintenanceFrames = frames;
+			}
+		}
+
+		void BeginSwapDropGrabEquip2HDrawMaintenance(bool hadWorldGrabRef)
+		{
+			s_swapDropGrabDrawMaintenance = true;
+			s_swapDropGrabHadWorldRef = hadWorldGrabRef;
+			ScheduleGrabEquip2HDrawMaintenance(kGrabEquip2HDrawMaintenanceInitialFrames);
+
+			PlayerCharacter* player = *g_thePlayer;
+			if (player && ShouldAllowGrabEquip2HDrawMaintenance(player))
+			{
+				EnsurePlayerWeaponDrawn(player);
+			}
+
+			LOG_INFO("Weapon Unlocked VR: [swapdrop] 2H grab-equip draw maintenance started (%d frames%s)",
+				kGrabEquip2HDrawMaintenanceInitialFrames,
+				hadWorldGrabRef ? ", world-ref crosshair wait expected" : "");
+		}
+
+		void ExtendSwapDropGrabEquip2HDrawMaintenanceForProxyConvert()
+		{
+			if (!s_swapDropGrabDrawMaintenance)
+			{
+				return;
+			}
+
+			int extendFrames = kConvertSettleFrames + kGrabEquip2HDrawMaintenanceTailFrames;
+			if (s_swapDropGrabHadWorldRef)
+			{
+				extendFrames += kCrosshairClearMaxWaitFrames;
+			}
+
+			ScheduleGrabEquip2HDrawMaintenance(extendFrames);
+			LOG_INFO("Weapon Unlocked VR: [swapdrop] 2H grab-equip draw maintenance extended through proxy convert (%d frames)",
+				extendFrames);
+		}
+
+		void FinishSwapDropGrabEquip2HDrawMaintenance()
+		{
+			if (!s_swapDropGrabDrawMaintenance)
+			{
+				return;
+			}
+
+			s_swapDropGrabDrawMaintenance = false;
+			s_swapDropGrabHadWorldRef = false;
+			ScheduleGrabEquip2HDrawMaintenance(kGrabEquip2HDrawMaintenanceTailFrames);
+			LOG_INFO("Weapon Unlocked VR: [swapdrop] 2H grab-equip draw maintenance finishing (%d tail frames)",
+				kGrabEquip2HDrawMaintenanceTailFrames);
+		}
+
+		bool IsMoreHudLoaded()
+		{
+			static bool s_checked = false;
+			static bool s_loaded = false;
+			if (!s_checked)
+			{
+				s_loaded = GetModuleHandleA("AHZmoreHUDPlugin.dll") != nullptr;
+				s_checked = true;
+			}
+			return s_loaded;
+		}
+
+		InventoryEntryData* FindInventoryEntry(Actor* actor, TESForm* item);
+
+		void EnsureInventoryEntryExtendData(InventoryEntryData* entry)
+		{
+			if (!entry || entry->extendDataList)
+			{
+				return;
+			}
+
+			entry->extendDataList = ExtendDataList::Create();
+		}
+
+		void EnsureInventoryEntryExtendData(Actor* actor, TESForm* item)
+		{
+			EnsureInventoryEntryExtendData(FindInventoryEntry(actor, item));
+		}
+
+		void AddCannotWearToAllExtraLists(InventoryEntryData* entry)
+		{
+			if (!entry || !entry->extendDataList)
+			{
+				return;
+			}
+
+			for (ExtendDataList::Iterator it = entry->extendDataList->Begin(); !it.End(); ++it)
+			{
+				BaseExtraList* extraList = it.Get();
+				if (!extraList || extraList->GetByType(kExtraData_CannotWear))
+				{
+					continue;
+				}
+				extraList->Add(kExtraData_CannotWear, ExtraCannotWear::Create());
+			}
+		}
+
 		// Papyrus ObjectReference.RemoveItem native (same address the shield path uses).
 		typedef void(*_RemoveItem_Native)(VMClassRegistry* registry, UInt32 stackId, TESObjectREFR* akSource, TESForm* akItemToRemove, SInt32 aiCount, bool abSilent, TESObjectREFR* akOtherContainer);
 		RelocAddr<_RemoveItem_Native> RemoveItem_Native(0x009D1190);
@@ -162,6 +350,187 @@ namespace BarebonesVR
 			}
 			InventoryEntryData* entryData = containerChanges->data->FindItemEntry(item);
 			return entryData != nullptr && entryData->countDelta > 0;
+		}
+
+		// Last-resort cleanup for an inventory entry whose Worn/WornLeft extras the engine refuses to
+		// clear (UnequipItem no-ops on records it doesn't consider equipped, so the stale flags persist
+		// forever). Unlinks the stale ExtraWorn/ExtraWornLeft nodes so the entry no longer reports worn
+		// and a subsequent RemoveItem can never free an extra list still flagged as live-worn. Only call
+		// this after the equip queue has had kWornClearWaitFrames to drain, so nothing is still reading
+		// the entry. The unlinked nodes are intentionally leaked (they're tiny) rather than freed, in
+		// case anything still holds a raw pointer to them.
+		void StripStaleWornExtras(Actor* actor, TESForm* item)
+		{
+			if (!actor || !item)
+			{
+				return;
+			}
+			ExtraContainerChanges* containerChanges = static_cast<ExtraContainerChanges*>(
+				actor->extraData.GetByType(kExtraData_ContainerChanges));
+			if (!containerChanges || !containerChanges->data)
+			{
+				return;
+			}
+			InventoryEntryData* entryData = containerChanges->data->FindItemEntry(item);
+			if (!entryData)
+			{
+				return;
+			}
+			BaseExtraList* rl = nullptr;
+			BaseExtraList* ll = nullptr;
+			entryData->GetExtraWornBaseLists(&rl, &ll);
+			if (rl)
+			{
+				rl->Remove(kExtraData_Worn, rl->GetByType(kExtraData_Worn));
+			}
+			if (ll)
+			{
+				ll->Remove(kExtraData_WornLeft, ll->GetByType(kExtraData_WornLeft));
+			}
+		}
+
+		InventoryEntryData* FindInventoryEntry(Actor* actor, TESForm* item)
+		{
+			if (!actor || !item)
+			{
+				return nullptr;
+			}
+			ExtraContainerChanges* containerChanges = static_cast<ExtraContainerChanges*>(
+				actor->extraData.GetByType(kExtraData_ContainerChanges));
+			if (!containerChanges || !containerChanges->data)
+			{
+				return nullptr;
+			}
+			return containerChanges->data->FindItemEntry(item);
+		}
+
+		// While a proxy stands in for a 2H weapon, hide the real record by zeroing countDelta instead
+		// of calling RemoveItem. RemoveItem destroys the InventoryEntryData / extendDataList, but
+		// PlayerCharacter::Update (and the equip/biped pipeline) can keep stale pointers to those
+		// extra lists for many frames after a same-slot swap - freeing them causes UAF CTDs on the
+		// main thread (confirmed: crash in BSExtraDataList::GetExtraDataWithoutLocking on the original
+		// weapon form after convert logged worn=0 and RemoveItem).
+		bool SoftHideInventoryEntry(Actor* actor, TESForm* item)
+		{
+			InventoryEntryData* entry = FindInventoryEntry(actor, item);
+			if (!entry || entry->countDelta <= 0)
+			{
+				return false;
+			}
+			entry->countDelta = 0;
+			return true;
+		}
+
+		bool RestoreSoftHiddenInventoryEntry(Actor* actor, TESForm* item)
+		{
+			InventoryEntryData* entry = FindInventoryEntry(actor, item);
+			if (!entry || entry->countDelta > 0)
+			{
+				return false;
+			}
+			entry->countDelta = 1;
+			return true;
+		}
+
+		// moreHUD dereferences inventory entry/extra-list pointers when building HUD item cards.
+		// countDelta=0 soft-hide leaves a valid entry but breaks that lookup (RBX=0 CTD). Keep the
+		// entry visible (countDelta unchanged) and mark every extra list CannotWear instead.
+		bool SuppressOriginalInventoryEntryForMoreHud(Actor* actor, TESForm* item)
+		{
+			InventoryEntryData* entry = FindInventoryEntry(actor, item);
+			if (!entry || entry->countDelta <= 0)
+			{
+				return false;
+			}
+
+			EnsureInventoryEntryExtendData(entry);
+			AddCannotWearToAllExtraLists(entry);
+			return true;
+		}
+
+		bool RestoreSuppressedInventoryEntryForMoreHud(Actor* actor, TESForm* item)
+		{
+			InventoryEntryData* entry = FindInventoryEntry(actor, item);
+			if (!entry || !entry->extendDataList)
+			{
+				return false;
+			}
+
+			bool removedAny = false;
+			for (ExtendDataList::Iterator it = entry->extendDataList->Begin(); !it.End(); ++it)
+			{
+				BaseExtraList* extraList = it.Get();
+				if (!extraList)
+				{
+					continue;
+				}
+				BSExtraData* cannotWear = extraList->GetByType(kExtraData_CannotWear);
+				if (cannotWear)
+				{
+					extraList->Remove(kExtraData_CannotWear, cannotWear);
+					removedAny = true;
+				}
+			}
+			return removedAny;
+		}
+
+		bool RestoreHiddenInventoryEntry(Actor* actor, TESForm* item)
+		{
+			if (RestoreSoftHiddenInventoryEntry(actor, item))
+			{
+				return true;
+			}
+			return RestoreSuppressedInventoryEntryForMoreHud(actor, item);
+		}
+
+		bool HideOriginalInventoryEntryWhileProxyActive(Actor* actor, TESForm* item)
+		{
+			if (IsMoreHudLoaded())
+			{
+				return SuppressOriginalInventoryEntryForMoreHud(actor, item);
+			}
+			return SoftHideInventoryEntry(actor, item);
+		}
+
+		bool IsCrosshairOnGrabbedItem(UInt32 grabRefId, TESForm* itemForm)
+		{
+			TESObjectREFR* crosshair = Hooks_Gameplay_GetCrosshairRef();
+			if (!crosshair)
+			{
+				return false;
+			}
+
+			if (grabRefId != 0 && crosshair->formID == grabRefId)
+			{
+				return true;
+			}
+
+			return itemForm && crosshair->baseForm == itemForm;
+		}
+
+		void RefreshPlayerInventoryView(Actor* actor)
+		{
+			if (actor)
+			{
+				papyrusActor::QueueNiNodeUpdate(actor);
+			}
+		}
+
+		void RestoreOriginalWeaponToInventory(Actor* actor, TESObjectREFR* actorRef, TESForm* weaponForm, const char* tag, UInt32 weaponFormId, const char* context)
+		{
+			if (!actor || !weaponForm)
+			{
+				return;
+			}
+			if (RestoreHiddenInventoryEntry(actor, weaponForm))
+			{
+				LOG_INFO("Weapon Unlocked VR: [%s] %s: restored hidden weapon %08X to inventory", tag, context, weaponFormId);
+			}
+			else if (!IsItemInInventory(actor, weaponForm))
+			{
+				LOG_INFO("Weapon Unlocked VR: [%s] %s: adding weapon %08X back to inventory", tag, context, weaponFormId);
+				AddItemToInventory(actorRef, weaponForm, 1, true);
+			}
 		}
 
 		const char* GetFormName(TESForm* form)
@@ -377,6 +746,13 @@ namespace BarebonesVR
 			// anim rig in the main hand (dual-wield resolution). The equip handler forces main-hand
 			// intent for it instead of resolving the spellwheel/HIGGS intent.
 			bool forceMainHandNextEquip = false;
+
+			// Swap Drop & Hold Redux grab-equip: the convert pipeline is driven directly from the
+			// provider callback (the equip event has already fired by then). Any follow-up equip
+			// event for the same original within this window is engine churn from that convert and
+			// must not start a second conversion.
+			UInt32 swapDropConvertFormId = 0;
+			std::chrono::steady_clock::time_point swapDropConvertTime{};
 
 			Weapon2HProxy(const char* tag_, UInt32 proxyBase_, UInt8 mainAnim_, UInt32 record_, bool (*match_)(TESForm*))
 				: tag(tag_), proxyBaseFormId(proxyBase_), mainHandAnimType(mainAnim_), recordType(record_), isMatch(match_)
@@ -767,6 +1143,7 @@ namespace BarebonesVR
 						LOG_INFO("Weapon Unlocked VR: [%s] added proxy %08X to inventory", m_w->tag, proxyFormId);
 					}
 				}
+				EnsureInventoryEntryExtendData(actor, proxyForm);
 
 				// Re-read the INI so the [Diagnostics] Skip2HModelSwap toggle is live per-equip.
 				loadConfig();
@@ -930,6 +1307,8 @@ namespace BarebonesVR
 				CALL_MEMBER_FN(equipMan, EquipItem)(actor, proxyForm, nullptr, 1, slot, true, false, false, nullptr);
 				LOG_INFO("Weapon Unlocked VR: [%s] equipped proxy %08X to %s hand",
 					m_w->tag, proxyFormId, m_intendedMainHand ? "main" : "off");
+				RefreshPlayerInventoryView(actor);
+				ExtendSwapDropGrabEquip2HDrawMaintenanceForProxyConvert();
 
 				// The 2H proxy is now in the off hand. If a proxy shield is being kept in the main hand
 				// (it was displaced by this 2H equip), tell the shield module it can now re-seat the
@@ -990,14 +1369,24 @@ namespace BarebonesVR
 			UInt32 m_removeFormId;
 			int m_maxWaitFrames;
 			int m_settleFrames;
+			// Pre-removal unequip state: the unequip is issued once, then we wait (re-queued per frame)
+			// for the engine's deferred equip queue to process it and clear the worn flag before the
+			// inventory removal is allowed to run.
+			bool m_unequipIssued = false;
+			int m_wornWaitFrames = kWornClearWaitFrames;
+			UInt32 m_grabRefId = 0;
+			int m_crosshairClearWaitFrames = 0;
+			bool m_loggedCrosshairWait = false;
 
-			ConvertInventoryTask(Weapon2HProxy* w, UInt32 actorFormId, UInt32 restoreFormId, UInt32 removeFormId, int maxWaitFrames, int settleFrames)
+			ConvertInventoryTask(Weapon2HProxy* w, UInt32 actorFormId, UInt32 restoreFormId, UInt32 removeFormId, int maxWaitFrames, int settleFrames, UInt32 grabRefId = 0, int crosshairClearWaitFrames = 0)
 				: m_w(w)
 				, m_actorFormId(actorFormId)
 				, m_restoreFormId(restoreFormId)
 				, m_removeFormId(removeFormId)
 				, m_maxWaitFrames(maxWaitFrames)
 				, m_settleFrames(settleFrames)
+				, m_grabRefId(grabRefId)
+				, m_crosshairClearWaitFrames(crosshairClearWaitFrames)
 			{
 			}
 
@@ -1005,8 +1394,12 @@ namespace BarebonesVR
 			{
 				if (g_task)
 				{
-					g_task->AddTask(new ConvertInventoryTask(
-						m_w, m_actorFormId, m_restoreFormId, m_removeFormId, m_maxWaitFrames, m_settleFrames));
+					ConvertInventoryTask* next = new ConvertInventoryTask(
+						m_w, m_actorFormId, m_restoreFormId, m_removeFormId, m_maxWaitFrames, m_settleFrames, m_grabRefId, m_crosshairClearWaitFrames);
+					next->m_unequipIssued = m_unequipIssued;
+					next->m_wornWaitFrames = m_wornWaitFrames;
+					next->m_loggedCrosshairWait = m_loggedCrosshairWait;
+					g_task->AddTask(next);
 				}
 			}
 
@@ -1044,62 +1437,111 @@ namespace BarebonesVR
 
 				TESObjectREFR* actorRef = DYNAMIC_CAST(actor, Actor, TESObjectREFR);
 
+				TESForm* removeForm = m_removeFormId ? LookupFormByID(m_removeFormId) : nullptr;
+				if (m_grabRefId != 0 && m_crosshairClearWaitFrames > 0 &&
+					IsCrosshairOnGrabbedItem(m_grabRefId, removeForm))
+				{
+					if (!m_loggedCrosshairWait)
+					{
+						m_loggedCrosshairWait = true;
+						LOG_INFO("Weapon Unlocked VR: [%s] convert: crosshair still on grabbed item %08X - deferring soft-hide for moreHUD",
+							m_w->tag, m_grabRefId);
+					}
+					--m_crosshairClearWaitFrames;
+					Reschedule();
+					return;
+				}
+
 				if (m_restoreFormId)
 				{
 					TESForm* restoreForm = LookupFormByID(m_restoreFormId);
-					// Only give the previous weapon back if it isn't already present, so rapid switching
-					// can't stack duplicate copies in the player's inventory.
+					// Give the previous weapon back if it isn't already visible in inventory (may be
+					// soft-hidden from its own proxy conversion).
 					if (restoreForm && !IsItemInInventory(actor, restoreForm))
 					{
-						LOG_INFO("Weapon Unlocked VR: [%s] convert: restoring previous weapon %08X to inventory", m_w->tag, m_restoreFormId);
-						AddItemToInventory(actorRef, restoreForm, 1, true);
+						RestoreOriginalWeaponToInventory(actor, actorRef, restoreForm, m_w->tag, m_restoreFormId, "convert");
 					}
 				}
 
-				TESForm* removeForm = m_removeFormId ? LookupFormByID(m_removeFormId) : nullptr;
 				if (removeForm)
 				{
 					// A 2H weapon is a same-slot swap, so the original can keep a STALE worn extra list
-					// even after the proxy has taken over the hand. Removing a still-worn item frees that
-					// ExtraDataList while the engine's equip / 3D-attach pipeline is still reading it - a
-					// use-after-free CTD (EXCEPTION_ACCESS_VIOLATION deep in the equip/container-changes
-					// code). So if it's still worn, cleanly unequip it FIRST (engine-suppressed,
-					// preventEquip=true). UnequipItem synchronously detaches the biped and clears the worn
-					// extra data before it returns, so the subsequent removal no longer frees a live list.
-					// This mirrors the proven RestoreWeaponTask proxy-removal path.
+					// even after the proxy has taken over the hand. If it's still worn, cleanly unequip it
+					// FIRST (engine-suppressed, preventEquip=true) - but UnequipItem is processed through
+					// the engine's DEFERRED equip queue, so the worn flag does NOT clear on this frame.
+					// We issue the unequip once, then re-queue until the worn flag clears (or we strip
+					// stale extras as a last resort). After that we SOFT-HIDE the entry (countDelta=0)
+					// instead of RemoveItem: PlayerCharacter::Update keeps stale pointers to the original
+					// weapon's extendDataList for many frames after a same-slot swap, and RemoveItem frees
+					// that memory (UAF CTD on main thread in BSExtraDataList::GetExtraDataWithoutLocking).
 					if (IsItemWorn(actor, removeForm))
 					{
-						EquipManager* equipMan = EquipManager::GetSingleton();
-						ExtraContainerChanges* cc = static_cast<ExtraContainerChanges*>(
-							actor->extraData.GetByType(kExtraData_ContainerChanges));
-						BaseExtraList* rl = nullptr;
-						BaseExtraList* ll = nullptr;
-						if (cc && cc->data)
+						if (!m_unequipIssued)
 						{
-							InventoryEntryData* entry = cc->data->FindItemEntry(removeForm);
-							if (entry)
+							m_unequipIssued = true;
+							EquipManager* equipMan = EquipManager::GetSingleton();
+							ExtraContainerChanges* cc = static_cast<ExtraContainerChanges*>(
+								actor->extraData.GetByType(kExtraData_ContainerChanges));
+							BaseExtraList* rl = nullptr;
+							BaseExtraList* ll = nullptr;
+							if (cc && cc->data)
 							{
-								entry->GetExtraWornBaseLists(&rl, &ll);
+								InventoryEntryData* entry = cc->data->FindItemEntry(removeForm);
+								if (entry)
+								{
+									entry->GetExtraWornBaseLists(&rl, &ll);
+								}
 							}
+							if (equipMan && rl)
+							{
+								CALL_MEMBER_FN(equipMan, UnequipItem)(actor, removeForm, rl, 1, GetRightHandSlot(), true, true, true, false, nullptr);
+							}
+							if (equipMan && ll)
+							{
+								CALL_MEMBER_FN(equipMan, UnequipItem)(actor, removeForm, ll, 1, GetLeftHandSlot(), true, true, true, false, nullptr);
+							}
+							LOG_INFO("Weapon Unlocked VR: [%s] convert: original %08X still worn (stale worn list) - unequipped, waiting for worn flag to clear before soft-hide",
+								m_w->tag, m_removeFormId);
 						}
-						if (equipMan && rl)
+
+						if (m_wornWaitFrames > 0)
 						{
-							CALL_MEMBER_FN(equipMan, UnequipItem)(actor, removeForm, rl, 1, GetRightHandSlot(), true, true, true, false, nullptr);
+							--m_wornWaitFrames;
+							Reschedule();
+							return;
 						}
-						if (equipMan && ll)
+
+						if (!IsMoreHudLoaded())
 						{
-							CALL_MEMBER_FN(equipMan, UnequipItem)(actor, removeForm, ll, 1, GetLeftHandSlot(), true, true, true, false, nullptr);
+							StripStaleWornExtras(actor, removeForm);
+							LOG_INFO("Weapon Unlocked VR: [%s] convert: original %08X worn flag never cleared - stripped stale worn extras before soft-hide",
+								m_w->tag, m_removeFormId);
 						}
-						LOG_INFO("Weapon Unlocked VR: [%s] convert: original %08X still worn (stale worn list) - unequipped before removal to avoid freeing a live extra list",
-							m_w->tag, m_removeFormId);
+						else
+						{
+							LOG_INFO("Weapon Unlocked VR: [%s] convert: original %08X worn flag never cleared - skipping worn-extra strip for moreHUD",
+								m_w->tag, m_removeFormId);
+						}
 					}
 
-					LOG_INFO("Weapon Unlocked VR: [%s] convert: removing weapon %08X from inventory (worn=%d)",
-						m_w->tag, m_removeFormId, IsItemWorn(actor, removeForm) ? 1 : 0);
-					RemoveItemFromInventory(actorRef, removeForm, 1, true);
+					const bool hidden = HideOriginalInventoryEntryWhileProxyActive(actor, removeForm);
+					InventoryEntryData* hiddenEntry = FindInventoryEntry(actor, removeForm);
+					if (IsMoreHudLoaded())
+					{
+						LOG_INFO("Weapon Unlocked VR: [%s] convert: moreHUD suppress on weapon %08X (countDelta=%d, worn=%d, didSuppress=%d)",
+							m_w->tag, m_removeFormId, hiddenEntry ? hiddenEntry->countDelta : -1,
+							IsItemWorn(actor, removeForm) ? 1 : 0, hidden ? 1 : 0);
+					}
+					else
+					{
+						LOG_INFO("Weapon Unlocked VR: [%s] convert: soft-hiding weapon %08X (countDelta=0, worn=%d, didHide=%d)",
+							m_w->tag, m_removeFormId, IsItemWorn(actor, removeForm) ? 1 : 0, hidden ? 1 : 0);
+					}
 				}
 
 				LOG_INFO("Weapon Unlocked VR: [%s] convert: complete", m_w->tag);
+				RefreshPlayerInventoryView(actor);
+				FinishSwapDropGrabEquip2HDrawMaintenance();
 			}
 
 			virtual void Dispose() override
@@ -1114,7 +1556,10 @@ namespace BarebonesVR
 			{
 				return;
 			}
-			g_task->AddTask(new ConvertInventoryTask(&w, actorFormId, restoreFormId, removeFormId, 90, kConvertSettleFrames));
+			const UInt32 grabRefId = s_swapDropPendingGrabRefId;
+			const int crosshairWait = grabRefId != 0 ? kCrosshairClearMaxWaitFrames : 0;
+			s_swapDropPendingGrabRefId = 0;
+			g_task->AddTask(new ConvertInventoryTask(&w, actorFormId, restoreFormId, removeFormId, 90, kConvertSettleFrames, grabRefId, crosshairWait));
 		}
 
 		// When the proxy leaves the hand for good (a genuine stow), take it back out of the inventory
@@ -1137,6 +1582,14 @@ namespace BarebonesVR
 			{
 			}
 
+			void Reschedule()
+			{
+				if (g_task)
+				{
+					g_task->AddTask(new RestoreWeaponTask(m_w, m_actorFormId, m_proxyFormId, m_weaponFormId, m_framesLeft));
+				}
+			}
+
 			virtual void Run() override
 			{
 				TESForm* actorForm = LookupFormByID(m_actorFormId);
@@ -1157,10 +1610,7 @@ namespace BarebonesVR
 				if (m_framesLeft > 0)
 				{
 					--m_framesLeft;
-					if (g_task)
-					{
-						g_task->AddTask(new RestoreWeaponTask(m_w, m_actorFormId, m_proxyFormId, m_weaponFormId, m_framesLeft));
-					}
+					Reschedule();
 					return;
 				}
 
@@ -1169,9 +1619,14 @@ namespace BarebonesVR
 
 				if (proxyForm)
 				{
-					// If auto-re-equip put the proxy back on a hand, unequip it first (suppress the event
-					// so it isn't mistaken for a player action), then remove it from inventory so it can't
-					// be auto-re-equipped again.
+					// If auto-re-equip put the proxy back on a hand, unequip it and remove it from
+					// inventory IN THE SAME FRAME (the long-proven behavior). Do NOT wait for the worn
+					// flag to clear here: the engine auto-re-equips the proxy again during any wait
+					// (the hand is otherwise empty), so the flag never clears - and force-stripping the
+					// worn extras off a GENUINELY equipped item and then removing it corrupts the
+					// engine's live equip state, which hard-freezes the game on the next equip. The
+					// same-frame removal lands before the auto-equip can re-process, closing that
+					// window entirely.
 					if (IsItemWorn(actor, proxyForm))
 					{
 						EquipManager* equipMan = EquipManager::GetSingleton();
@@ -1204,22 +1659,16 @@ namespace BarebonesVR
 					RemoveItemFromInventory(actorRef, proxyForm, 1, true);
 				}
 
-				// Give the original back only if it isn't already there (the convert may have left it in
-				// inventory when it was still worn) so we never stack duplicates.
+				// Give the original back (un-hide if we soft-hidden it during convert, else add fresh).
 				int shoulderZone = 0;
 				if (ShouldFinalizeAsShoulderHolster(m_weaponFormId, &shoulderZone))
 				{
-					if (weaponForm && !IsItemInInventory(actor, weaponForm))
-					{
-						LOG_INFO("Weapon Unlocked VR: [%s] restore: adding weapon %08X back to inventory for shoulder holster cache", m_w->tag, m_weaponFormId);
-						AddItemToInventory(actorRef, weaponForm, 1, true);
-					}
+					RestoreOriginalWeaponToInventory(actor, actorRef, weaponForm, m_w->tag, m_weaponFormId, "restore (shoulder holster)");
 					FinalizeShoulderHolsterRestore(actor, m_weaponFormId, shoulderZone);
 				}
-				else if (weaponForm && !IsItemInInventory(actor, weaponForm))
+				else
 				{
-					LOG_INFO("Weapon Unlocked VR: [%s] restore: adding weapon %08X back to inventory", m_w->tag, m_weaponFormId);
-					AddItemToInventory(actorRef, weaponForm, 1, true);
+					RestoreOriginalWeaponToInventory(actor, actorRef, weaponForm, m_w->tag, m_weaponFormId, "restore");
 				}
 			}
 
@@ -1356,6 +1805,91 @@ namespace BarebonesVR
 			}
 		};
 
+		// Runs the full original -> proxy conversion for an original 2H weapon that just landed in a
+		// hand with a known hand intent. Shared by the equip-event handler (spellwheel / holster /
+		// menu intent) and the Swap Drop & Hold Redux grab-equip path (intent comes from the
+		// provider's VR controller).
+		void StartOriginal2HConvert(Weapon2HProxy& w, Actor* actor, UInt32 formId, bool intendedMainHand)
+		{
+			TESForm* item = LookupFormByID(formId);
+			if (!actor || !item)
+			{
+				return;
+			}
+
+			// Capture the original weapon's model + name now, to transfer onto the proxy.
+			TESObjectWEAP* origWeapon = DYNAMIC_CAST(item, TESForm, TESObjectWEAP);
+			const std::string origModelPath = GetWeaponModelPath(origWeapon);
+			const std::string origName = GetFormName(item);
+
+			// This is a (new) weapon equip - if a proxy stow was pending it means we're switching
+			// weapons, not stowing. Cancel it; the convert restores the previous one.
+			if (w.pendingStow)
+			{
+				w.pendingStow = false;
+				LOG_INFO("Weapon Unlocked VR: [%s] new weapon equip -> cancelling pending proxy stow (treat as switch)", w.tag);
+			}
+
+			// If a proxy shield is in the main hand, an OFF-hand 2H equip would let the engine knock
+			// the shield out of the main hand (this original weapon is genuinely two-handed) and the
+			// shield logic would then stow it. Tell the shield module to keep the shield and re-seat
+			// it to the main hand once this 2H proxy settles in the off hand. A MAIN-hand 2H equip
+			// is a swap (shield out, 2H in) - stow the proxy so it does not linger in inventory.
+			if (intendedMainHand)
+			{
+				if (GetActiveShieldProxyOriginalFormId() != 0)
+				{
+					NotifyMainHand2HEquipStowShield(actor);
+				}
+			}
+			else
+			{
+				NotifyOffHand2HEquipKeepShield();
+			}
+
+			// Both a main-hand and an off-hand equip intent unequip the weapon from the main hand.
+			// Deferred a couple of frames so the equip settles first.
+			LOG_INFO("Weapon Unlocked VR: [%s] %s-hand intent -> scheduling unequip of \"%s\" (record %08X) from main hand",
+				w.tag, intendedMainHand ? "main" : "off", GetFormName(item), formId);
+
+			ScheduleUnequipWeapon(w, actor->formID, formId, intendedMainHand, origModelPath, origName, 2);
+		}
+
+		// Cross-body hand swap (Swap Drop & Hold Redux kSwapPullComplete): the proxy is already worn and
+		// the original is soft-hidden in inventory, so we cannot run the grab path (equip original ->
+		// unequip original -> equip proxy). Re-seat the existing proxy directly in the destination hand.
+		void StartOriginal2HHandSwap(Weapon2HProxy& w, Actor* actor, UInt32 formId, bool intendedMainHand)
+		{
+			TESForm* item = LookupFormByID(formId);
+			if (!actor || !item)
+			{
+				return;
+			}
+
+			TESObjectWEAP* origWeapon = DYNAMIC_CAST(item, TESForm, TESObjectWEAP);
+			const std::string origModelPath = GetWeaponModelPath(origWeapon);
+			const std::string origName = GetFormName(item);
+
+			w.pendingStow = false;
+
+			if (intendedMainHand)
+			{
+				if (GetActiveShieldProxyOriginalFormId() != 0)
+				{
+					NotifyMainHand2HEquipStowShield(actor);
+				}
+			}
+			else
+			{
+				NotifyOffHand2HEquipKeepShield();
+			}
+
+			LOG_INFO("Weapon Unlocked VR: [%s] cross-body swap -> scheduling proxy equip to %s hand (original %08X)",
+				w.tag, intendedMainHand ? "main" : "off", formId);
+
+			ScheduleEquipProxy(w, actor->formID, formId, intendedMainHand, origModelPath, origName, 2);
+		}
+
 		// Single equip listener for every 2H weapon pipeline. On equip it figures out which weapon type
 		// (if any) was equipped and runs that context's proxy flow; on unequip it detects a stow of any
 		// context's proxy. Both share the exact same logic, parameterized by the matched context.
@@ -1469,11 +2003,6 @@ namespace BarebonesVR
 
 				ArmThrowCatchEquipIntentIfActive(evn->baseObject);
 
-				// Capture the original weapon's model + name now, to transfer onto the proxy.
-				TESObjectWEAP* origWeapon = DYNAMIC_CAST(item, TESForm, TESObjectWEAP);
-				const std::string origModelPath = GetWeaponModelPath(origWeapon);
-				const std::string origName = GetFormName(item);
-
 				bool intendedMainHand = false;
 				bool fromMenu = false;
 
@@ -1505,29 +2034,7 @@ namespace BarebonesVR
 					intendedMainHand ? "main" : "off",
 					fromMenu ? " (from menu)" : "");
 
-				// This is a (new) weapon equip - if a proxy stow was pending it means we're switching
-				// weapons, not stowing. Cancel it; the convert restores the previous one.
-				if (w->pendingStow)
-				{
-					w->pendingStow = false;
-					LOG_INFO("Weapon Unlocked VR: [%s] new weapon equip -> cancelling pending proxy stow (treat as switch)", w->tag);
-				}
-
-				// If a proxy shield is in the main hand, an OFF-hand 2H equip would let the engine knock
-				// the shield out of the main hand (this original weapon is genuinely two-handed) and the
-				// shield logic would then stow it. Tell the shield module to keep the shield and re-seat
-				// it to the main hand once this 2H proxy settles in the off hand.
-				if (!intendedMainHand)
-				{
-					NotifyOffHand2HEquipKeepShield();
-				}
-
-				// Both a main-hand and an off-hand equip intent unequip the weapon from the main hand.
-				// Deferred a couple of frames so the equip settles first.
-				LOG_INFO("Weapon Unlocked VR: [%s] %s-hand intent -> scheduling unequip of \"%s\" (record %08X) from main hand",
-					w->tag, intendedMainHand ? "main" : "off", GetFormName(item), evn->baseObject);
-
-				ScheduleUnequipWeapon(*w, actor->formID, evn->baseObject, intendedMainHand, origModelPath, origName, 2);
+				StartOriginal2HConvert(*w, actor, evn->baseObject, intendedMainHand);
 
 				return kEvent_Continue;
 			}
@@ -1646,6 +2153,14 @@ namespace BarebonesVR
 		bool s_manualOffhandFireForgetPrimed = false;
 		bool s_manualOffhandIsLeftGameHand = true;
 		std::chrono::steady_clock::time_point s_lastManualOffhandMagickaDrainTime{};
+
+		// Manual main-hand casting while a real off-hand shield is equipped (armed from the first block).
+		bool s_offShieldMainTriggerWasDown = false;
+		bool s_offShieldMainGripWasDown = false;
+		bool s_manualOffShieldMainConcentrationCasting = false;
+		bool s_manualOffShieldMainFireForgetPrimed = false;
+		bool s_manualOffShieldMainIsLeftGameHand = true;
+		std::chrono::steady_clock::time_point s_lastManualOffShieldMainMagickaDrainTime{};
 
 		// ---- Manual cast charge SFX (SNDR / BGSSoundDescriptorForm) ---------------------------------
 		// The off-hand spell is cast manually (the engine won't, while a 2H-anim proxy is in the main
@@ -2122,9 +2637,9 @@ namespace BarebonesVR
 			if (wasActive && player)
 			{
 				SetManualOffhandCastingAnim(player, s_manualOffhandIsLeftGameHand, false);
+				StopManualCastChargeSound();
+				StopManualCastConcentrationSound();
 			}
-			StopManualCastChargeSound();
-			StopManualCastConcentrationSound();
 			s_manualOffhandConcentrationCasting = false;
 			s_manualOffhandFireForgetPrimed = false;
 		}
@@ -2254,12 +2769,19 @@ namespace BarebonesVR
 				return;
 			}
 
-			// Main hand must currently hold one of our 2H proxies (its 2H anim type is what blocks the
-			// engine's own off-hand casting and is the reason we cast manually).
+			// Main hand must hold a 2H proxy (always manual off-hand cast) OR a proxy shield with manual
+			// off-hand casting armed from the first block.
 			TESForm* mainObj = player->GetEquippedObject(mainHandIsLeftGameHand);
-			if (!mainObj || ContextForProxyForm(mainObj->formID) == nullptr)
+			const bool twoHandProxyMain = mainObj && ContextForProxyForm(mainObj->formID) != nullptr;
+			const bool proxyShieldOffManual = IsProxyShieldOffHandManualCastArmed()
+				&& ProxyShieldOffHandManualCastEligible(player);
+
+			if (!twoHandProxyMain && !proxyShieldOffManual)
 			{
-				StopManualOffhandConcentrationCast(player, spellCaster);
+				if (s_manualOffhandConcentrationCasting || s_manualOffhandFireForgetPrimed)
+				{
+					StopManualOffhandConcentrationCast(player, spellCaster);
+				}
 				s_offhandTriggerWasDown = false;
 				s_offhandGripWasDown = false;
 				return;
@@ -2268,7 +2790,10 @@ namespace BarebonesVR
 			SpellItem* offSpell = offHandIsLeftGameHand ? player->leftHandSpell : player->rightHandSpell;
 			if (!offSpell || !spellCaster)
 			{
-				StopManualOffhandConcentrationCast(player, spellCaster);
+				if (s_manualOffhandConcentrationCasting || s_manualOffhandFireForgetPrimed)
+				{
+					StopManualOffhandConcentrationCast(player, spellCaster);
+				}
 				s_offhandTriggerWasDown = false;
 				s_offhandGripWasDown = false;
 				return;
@@ -2436,6 +2961,203 @@ namespace BarebonesVR
 			s_offhandGripWasDown = gripDown;
 		}
 
+		void StopManualOffShieldMainConcentrationCast(PlayerCharacter* player, ActorMagicCaster* caster)
+		{
+			const bool wasActive = s_manualOffShieldMainConcentrationCasting || s_manualOffShieldMainFireForgetPrimed;
+
+			if (caster && s_manualOffShieldMainConcentrationCasting)
+			{
+				CALL_MEMBER_FN(caster, InterruptCast)();
+			}
+
+			if (wasActive && player)
+			{
+				SetManualOffhandCastingAnim(player, s_manualOffShieldMainIsLeftGameHand, false);
+				StopManualCastChargeSound();
+				StopManualCastConcentrationSound();
+			}
+			s_manualOffShieldMainConcentrationCasting = false;
+			s_manualOffShieldMainFireForgetPrimed = false;
+		}
+
+		void UpdateManualMainHandOffShieldCasting()
+		{
+			if (!IsOffHandShieldMainHandManualCastArmed())
+			{
+				return;
+			}
+
+			PlayerCharacter* player = *g_thePlayer;
+			if (!player)
+			{
+				return;
+			}
+
+			const bool mainHandIsLeftGameHand = (leftHandedMode != 0);
+
+			ActorMagicCaster* spellCaster = player->magicCasters[mainHandIsLeftGameHand ? Actor::SlotTypes::kLeftHand : Actor::SlotTypes::kRightHand];
+
+			if (player->IsDead(1))
+			{
+				DisarmOffHandShieldMainHandManualCast();
+				return;
+			}
+
+			if (!OffHandShieldMainHandManualCastEligible(player))
+			{
+				DisarmOffHandShieldMainHandManualCast();
+				return;
+			}
+
+			SpellItem* mainSpell = mainHandIsLeftGameHand ? player->leftHandSpell : player->rightHandSpell;
+			if (!mainSpell || !spellCaster)
+			{
+				StopManualOffShieldMainConcentrationCast(player, spellCaster);
+				s_offShieldMainTriggerWasDown = false;
+				s_offShieldMainGripWasDown = false;
+				return;
+			}
+
+			if (IsInputCapturingMenuOpen())
+			{
+				StopManualOffShieldMainConcentrationCast(player, spellCaster);
+				s_offShieldMainTriggerWasDown = false;
+				s_offShieldMainGripWasDown = false;
+				return;
+			}
+
+			bool triggerDown = false;
+			GetOffhandControllerTrigger(GameHandToVRController(mainHandIsLeftGameHand), triggerDown);
+
+			bool gripDown = false;
+			GetOffhandControllerGrip(GameHandToVRController(mainHandIsLeftGameHand), gripDown);
+
+			const bool pressedEdge = triggerDown && !s_offShieldMainTriggerWasDown;
+			const bool releasedEdge = !triggerDown && s_offShieldMainTriggerWasDown;
+
+			if (gripDown && (s_manualOffShieldMainFireForgetPrimed || s_manualOffShieldMainConcentrationCasting))
+			{
+				if (spellCaster)
+				{
+					CALL_MEMBER_FN(spellCaster, InterruptCast)();
+				}
+				SetManualOffhandCastingAnim(player, s_manualOffShieldMainIsLeftGameHand, false);
+				StopManualCastChargeSound();
+				StopManualCastConcentrationSound();
+				s_manualOffShieldMainFireForgetPrimed = false;
+				s_manualOffShieldMainConcentrationCasting = false;
+				LOG_INFO("Weapon Unlocked VR: [block+spell] grip pressed during charge -> cancelled manual main-hand cast");
+				s_offShieldMainTriggerWasDown = triggerDown;
+				s_offShieldMainGripWasDown = gripDown;
+				return;
+			}
+
+			if (pressedEdge)
+			{
+				const bool concentration = mainSpell->data.castingType == SpellItem::CastingType::kConcentration;
+				const float spellCost = GetManualOffhandSpellMagickaCost(mainSpell, player);
+				const float currentMagicka = player->actorValueOwner.GetCurrent(kMagickaActorValue);
+				const bool hasMagicka = concentration ? (currentMagicka > 0.0f) : HasManualOffhandMagicka(player, spellCost);
+
+				float alchStrength = 1.0f;
+				CannotCastReason castReason = CannotCastReason::kOK;
+				const bool canCast = spellCaster->CheckCast(mainSpell, false, &alchStrength, &castReason, false);
+
+				if (!hasMagicka)
+				{
+					sub_DebugNotification("You do not have enough magicka to cast this spell.", nullptr, true);
+				}
+
+				if (hasMagicka && canCast)
+				{
+					if (concentration)
+					{
+						if (CastImmediateOffhandSpell(spellCaster, mainSpell, player, alchStrength, true))
+						{
+							s_manualOffShieldMainIsLeftGameHand = mainHandIsLeftGameHand;
+							SetManualOffhandCastingAnim(player, mainHandIsLeftGameHand, true);
+							s_manualOffShieldMainConcentrationCasting = true;
+							s_lastManualOffShieldMainMagickaDrainTime = std::chrono::steady_clock::now();
+							StartManualCastConcentrationSound(mainSpell, player, mainHandIsLeftGameHand);
+						}
+					}
+					else
+					{
+						s_manualOffShieldMainIsLeftGameHand = mainHandIsLeftGameHand;
+						SetManualOffhandCastingAnim(player, mainHandIsLeftGameHand, true);
+						s_manualOffShieldMainFireForgetPrimed = true;
+						StartManualCastChargeSound(mainSpell, player, mainHandIsLeftGameHand);
+					}
+				}
+			}
+			else if (releasedEdge)
+			{
+				if (s_manualOffShieldMainFireForgetPrimed)
+				{
+					const float spellCost = GetManualOffhandSpellMagickaCost(mainSpell, player);
+					if (!HasManualOffhandMagicka(player, spellCost))
+					{
+						CALL_MEMBER_FN(spellCaster, InterruptCast)();
+					}
+					else
+					{
+						float alchStrength = 1.0f;
+						CannotCastReason castReason = CannotCastReason::kOK;
+						if (spellCaster->CheckCast(mainSpell, false, &alchStrength, &castReason, false))
+						{
+							if (CastImmediateOffhandSpell(spellCaster, mainSpell, player, alchStrength, false))
+							{
+								ConsumeManualOffhandMagicka(player, spellCost);
+								PlayManualCastReleaseSound(mainSpell, player, mainHandIsLeftGameHand);
+							}
+							else
+							{
+								CALL_MEMBER_FN(spellCaster, InterruptCast)();
+							}
+						}
+					}
+				}
+				StopManualOffShieldMainConcentrationCast(player, spellCaster);
+			}
+
+			if (s_manualOffShieldMainConcentrationCasting && triggerDown)
+			{
+				const auto now = std::chrono::steady_clock::now();
+				const float costPerSec = GetManualOffhandSpellMagickaCost(mainSpell, player);
+				if (costPerSec > 0.0f)
+				{
+					const float dtSec = std::chrono::duration_cast<std::chrono::duration<float>>(
+						now - s_lastManualOffShieldMainMagickaDrainTime).count();
+					s_lastManualOffShieldMainMagickaDrainTime = now;
+
+					const float drain = costPerSec * (dtSec > 0.0f ? dtSec : 0.0f);
+					const float currentMagicka = player->actorValueOwner.GetCurrent(kMagickaActorValue);
+
+					if (currentMagicka <= 0.0f || drain >= currentMagicka)
+					{
+						if (currentMagicka > 0.0f)
+						{
+							player->actorValueOwner.RestoreActorValue(Actor::kDamage, kMagickaActorValue, -currentMagicka);
+						}
+						StopManualOffShieldMainConcentrationCast(player, spellCaster);
+					}
+					else if (drain > 0.0f)
+					{
+						player->actorValueOwner.RestoreActorValue(Actor::kDamage, kMagickaActorValue, -drain);
+					}
+				}
+			}
+
+			const bool activelyCasting = s_manualOffShieldMainFireForgetPrimed || s_manualOffShieldMainConcentrationCasting;
+			if (triggerDown && activelyCasting)
+			{
+				TriggerOffhandHaptic(GameHandToVRController(mainHandIsLeftGameHand), kManualCastHapticMicroSec);
+			}
+
+			s_offShieldMainTriggerWasDown = triggerDown;
+			s_offShieldMainGripWasDown = gripDown;
+		}
+
 		// The casting work runs on the game's task thread (safer than the HIGGS pre-physics callback
 		// thread). The atomic guard stops more than one task being queued per frame.
 		std::atomic_bool s_manualOffhand2HCastingTaskQueued{ false };
@@ -2445,6 +3167,7 @@ namespace BarebonesVR
 		public:
 			virtual void Run() override
 			{
+				UpdateManualMainHandOffShieldCasting();
 				UpdateManualOffhand2HCasting();
 				s_manualOffhand2HCastingTaskQueued.store(false, std::memory_order_release);
 			}
@@ -2454,6 +3177,29 @@ namespace BarebonesVR
 				delete this;
 			}
 		};
+	}
+
+	void TickGrabEquip2HDrawMaintenanceImpl()
+	{
+		if (g_twoHandedProxiesDisabled || s_grabEquip2HDrawMaintenanceFrames <= 0)
+		{
+			return;
+		}
+
+		PlayerCharacter* player = *g_thePlayer;
+		if (!player)
+		{
+			s_grabEquip2HDrawMaintenanceFrames = 0;
+			return;
+		}
+
+		if (!ShouldAllowGrabEquip2HDrawMaintenance(player))
+		{
+			return;
+		}
+
+		EnsurePlayerWeaponDrawn(player);
+		--s_grabEquip2HDrawMaintenanceFrames;
 	}
 
 	void SetupGreatswordEitherHandLog()
@@ -2592,7 +3338,9 @@ namespace BarebonesVR
 	// 2H proxy (which the engine treats as two-handed) is held in the main hand.
 	void Tick2HManualOffhandCasting()
 	{
-		if (g_twoHandedProxiesDisabled)
+		const bool shieldMainManualCast = IsOffHandShieldMainHandManualCastArmed();
+		const bool proxyShieldOffManualCast = IsProxyShieldOffHandManualCastArmed();
+		if (g_twoHandedProxiesDisabled && !shieldMainManualCast && !proxyShieldOffManualCast)
 		{
 			return;
 		}
@@ -2601,6 +3349,37 @@ namespace BarebonesVR
 		{
 			g_task->AddTask(new ManualOffhand2HCastingTask());
 		}
+	}
+
+	void StopOffHandShieldMainHandManualCast()
+	{
+		PlayerCharacter* player = *g_thePlayer;
+		const bool mainHandIsLeftGameHand = (leftHandedMode != 0);
+		ActorMagicCaster* spellCaster = nullptr;
+		if (player)
+		{
+			spellCaster = player->magicCasters[mainHandIsLeftGameHand ? Actor::SlotTypes::kLeftHand : Actor::SlotTypes::kRightHand];
+		}
+
+		StopManualOffShieldMainConcentrationCast(player, spellCaster);
+		s_offShieldMainTriggerWasDown = false;
+		s_offShieldMainGripWasDown = false;
+	}
+
+	void StopProxyShieldOffHandManualCast()
+	{
+		PlayerCharacter* player = *g_thePlayer;
+		const bool mainHandIsLeftGameHand = (leftHandedMode != 0);
+		const bool offHandIsLeftGameHand = !mainHandIsLeftGameHand;
+		ActorMagicCaster* spellCaster = nullptr;
+		if (player)
+		{
+			spellCaster = player->magicCasters[offHandIsLeftGameHand ? Actor::SlotTypes::kLeftHand : Actor::SlotTypes::kRightHand];
+		}
+
+		StopManualOffhandConcentrationCast(player, spellCaster);
+		s_offhandTriggerWasDown = false;
+		s_offhandGripWasDown = false;
 	}
 
 	// SKSE co-save SAVE: persist, per weapon type, the original weapon the active proxy stands in for
@@ -2659,5 +3438,344 @@ namespace BarebonesVR
 		{
 			w->persistedFormId = 0;
 		}
+	}
+
+	bool RestoreSoftHidden2HWeapon(Actor* actor, UInt32 weaponFormId)
+	{
+		TESForm* form = LookupFormByID(weaponFormId);
+		return form && RestoreHiddenInventoryEntry(actor, form);
+	}
+
+	// ---- Swap Drop & Hold Redux integration --------------------------------------------------------
+	// SDHR's post-equip callback fires too late (it already EquipItem'd the original 2H weapon), so
+	// the first TESEquipEvent always misses hand intent. Register an intercept callback instead: SDHR
+	// calls it after pickup but BEFORE its default equip. We arm holster-style intent and run
+	// EquipOriginalItemViaIntentPipeline - the same route as spellwheel orb / shoulder holster - then
+	// return true so SDHR skips equipping the raw 2H record.
+	//
+	// Trigger-hold drop: SDHR unequips the equipped PROXY, PlaceAtMe's it, and RemoveItem's the proxy.
+	// Our unequip handler would then "stow" and restore the soft-hidden original -> inventory duplicate.
+	// On kTriggerHoldDropped we cancel that stow, purge the soft-hidden original, and remember the
+	// world drop so a later grab can re-enter the proxy pipeline.
+	static bool ResolveSwapDrop2HOriginalForm(
+		const SwapDropAndHoldReduxAPI::WeaponHandEvent& event,
+		TESForm*& outOriginalForm,
+		Weapon2HProxy*& outProxy)
+	{
+		outOriginalForm = nullptr;
+		outProxy = nullptr;
+
+		TESForm* form = LookupFormByID(event.weaponFormID);
+		if (!form)
+		{
+			return false;
+		}
+
+		UInt32 originalFormId = event.weaponFormID;
+		if (IsManaged2HProxyForm(event.weaponFormID))
+		{
+			originalFormId = GetActive2HProxyOriginalFormId(event.weaponFormID);
+			if (originalFormId == 0
+				&& s_swapDropDroppedOriginalFormId != 0
+				&& (event.weaponFormID == s_swapDropDroppedProxyFormId
+					|| (event.weaponRefID != 0 && event.weaponRefID == s_swapDropDroppedRefId)))
+			{
+				originalFormId = s_swapDropDroppedOriginalFormId;
+			}
+			if (originalFormId == 0)
+			{
+				Weapon2HProxy* proxyCtx = ContextForProxyForm(event.weaponFormID);
+				if (proxyCtx)
+				{
+					originalFormId = proxyCtx->persistedFormId;
+				}
+			}
+			if (originalFormId == 0)
+			{
+				return false;
+			}
+			form = LookupFormByID(originalFormId);
+		}
+
+		TESObjectWEAP* weapon = form ? DYNAMIC_CAST(form, TESForm, TESObjectWEAP) : nullptr;
+		const bool is2HType = weapon &&
+			(weapon->gameData.type == TESObjectWEAP::GameData::kType_TwoHandSword ||
+				weapon->gameData.type == TESObjectWEAP::GameData::kType_TwoHandAxe);
+		outProxy = is2HType ? ContextForOriginal(form) : nullptr;
+		if (!outProxy)
+		{
+			return false;
+		}
+
+		outOriginalForm = form;
+		return true;
+	}
+
+	static bool PrepareDroppedProxyInventoryForGrabEquip(Actor* actor, UInt32 proxyFormId, TESForm* originalForm)
+	{
+		TESObjectREFR* actorRef = actor ? DYNAMIC_CAST(actor, Actor, TESObjectREFR) : nullptr;
+		if (!actor || !actorRef || !originalForm)
+		{
+			return false;
+		}
+
+		TESForm* proxyForm = proxyFormId ? LookupFormByID(proxyFormId) : nullptr;
+		if (proxyForm)
+		{
+			InventoryEntryData* proxyEntry = FindInventoryEntry(actor, proxyForm);
+			if (proxyEntry)
+			{
+				const SInt32 count = proxyEntry->countDelta > 0 ? proxyEntry->countDelta : 1;
+				if (proxyEntry->countDelta <= 0)
+				{
+					proxyEntry->countDelta = 1;
+				}
+				RemoveItemFromInventory(actorRef, proxyForm, count, true);
+				LOG_INFO("Weapon Unlocked VR: [swapdrop] re-grab of dropped 2H proxy %08X - removed proxy from inventory before original pipeline",
+					proxyFormId);
+			}
+		}
+
+		if (!IsItemInInventory(actor, originalForm))
+		{
+			AddItemToInventory(actorRef, originalForm, 1, true);
+			LOG_INFO("Weapon Unlocked VR: [swapdrop] re-grab of dropped 2H proxy - added original %08X to inventory for pipeline",
+				originalForm->formID);
+		}
+
+		return true;
+	}
+
+	static void OnSwapDropTriggerHoldDropped(const SwapDropAndHoldReduxAPI::WeaponHandEvent& event)
+	{
+		if (event.eventType != SwapDropAndHoldReduxAPI::kTriggerHoldDropped)
+		{
+			return;
+		}
+
+		if (!IsManaged2HProxyForm(event.weaponFormID))
+		{
+			return;
+		}
+
+		Weapon2HProxy* w = ContextForProxyForm(event.weaponFormID);
+		PlayerCharacter* player = *g_thePlayer;
+		if (!w || !player)
+		{
+			return;
+		}
+
+		// Cancel the deferred stow restore that would put the soft-hidden original back in inventory.
+		w->pendingStow = false;
+
+		const UInt32 originalFormId = (w->activeFormId != 0) ? w->activeFormId : w->persistedFormId;
+		TESForm* originalForm = originalFormId ? LookupFormByID(originalFormId) : nullptr;
+		TESObjectREFR* actorRef = DYNAMIC_CAST(player, Actor, TESObjectREFR);
+
+		s_swapDropDroppedRefId = event.weaponRefID;
+		s_swapDropDroppedProxyFormId = event.weaponFormID;
+		s_swapDropDroppedOriginalFormId = originalFormId;
+		w->activeFormId = 0;
+
+		if (originalForm && actorRef)
+		{
+			// Soft-hidden (or moreHUD-suppressed) original must leave inventory - the weapon now exists
+			// as SDHR's world drop (proxy form with the original's mesh/name).
+			RestoreHiddenInventoryEntry(player, originalForm);
+			InventoryEntryData* entry = FindInventoryEntry(player, originalForm);
+			if (entry)
+			{
+				if (entry->countDelta <= 0)
+				{
+					entry->countDelta = 1;
+				}
+				const SInt32 count = entry->countDelta > 0 ? entry->countDelta : 1;
+				RemoveItemFromInventory(actorRef, originalForm, count, true);
+				LOG_INFO("Weapon Unlocked VR: [swapdrop] trigger-hold drop of 2H PROXY %08X - purged original %08X from inventory (world drop keeps the weapon, ref %08X)",
+					event.weaponFormID, originalFormId, event.weaponRefID);
+			}
+			else
+			{
+				LOG_INFO("Weapon Unlocked VR: [swapdrop] trigger-hold drop of 2H PROXY %08X - original %08X already absent from inventory (ref %08X)",
+					event.weaponFormID, originalFormId, event.weaponRefID);
+			}
+		}
+		else
+		{
+			LOG_INFO("Weapon Unlocked VR: [swapdrop] trigger-hold drop of 2H PROXY %08X - no original to purge (ref %08X)",
+				event.weaponFormID, event.weaponRefID);
+		}
+
+		RefreshPlayerInventoryView(player);
+	}
+
+	static bool OnSwapDropGrabEquipIntercept(const SwapDropAndHoldReduxAPI::WeaponHandEvent& event)
+	{
+		if (event.eventType != SwapDropAndHoldReduxAPI::kWeaponGrabEquipped &&
+			event.eventType != SwapDropAndHoldReduxAPI::kSwapPullComplete)
+		{
+			return false;
+		}
+
+		TESForm* originalForm = nullptr;
+		Weapon2HProxy* w = nullptr;
+		if (!ResolveSwapDrop2HOriginalForm(event, originalForm, w))
+		{
+			return false;
+		}
+
+		const UInt32 originalFormId = originalForm->formID;
+		const bool isSwap = event.eventType == SwapDropAndHoldReduxAPI::kSwapPullComplete;
+		const bool fromDroppedProxy = IsManaged2HProxyForm(event.weaponFormID)
+			&& s_swapDropDroppedOriginalFormId == originalFormId
+			&& (event.weaponFormID == s_swapDropDroppedProxyFormId
+				|| (event.weaponRefID != 0 && event.weaponRefID == s_swapDropDroppedRefId));
+
+		PlayerCharacter* player = *g_thePlayer;
+		if (!player)
+		{
+			return false;
+		}
+
+		const bool intendedMainHand = !VRControllerIsOffHand(event.isLeftVRController);
+
+		if (isSwap)
+		{
+			if (w->activeFormId != originalFormId)
+			{
+				return false;
+			}
+
+			LOG_INFO("Weapon Unlocked VR: [swapdrop] intercepting cross-body swap for original %08X -> proxy hand swap (%s hand, VR %s)",
+				originalFormId,
+				intendedMainHand ? "main" : "off",
+				event.isLeftVRController ? "LEFT" : "RIGHT");
+			StartOriginal2HHandSwap(*w, player, originalFormId, intendedMainHand);
+			return true;
+		}
+
+		if (w->activeFormId == originalFormId)
+		{
+			return false;
+		}
+
+		if (fromDroppedProxy)
+		{
+			if (!PrepareDroppedProxyInventoryForGrabEquip(player, event.weaponFormID, originalForm))
+			{
+				return false;
+			}
+			ClearSwapDropDroppedMapping();
+		}
+
+		const char* action = fromDroppedProxy ? "grab equip (dropped proxy)" : "grab equip";
+		const bool hadWorldGrabRef = event.weaponRefID != 0;
+		if (hadWorldGrabRef)
+		{
+			s_swapDropPendingGrabRefId = event.weaponRefID;
+		}
+		BeginSwapDropGrabEquip2HDrawMaintenance(hadWorldGrabRef);
+		LOG_INFO("Weapon Unlocked VR: [swapdrop] intercepting %s for original %08X -> spellwheel/holster proxy pipeline (%s hand, VR %s)",
+			action,
+			originalFormId,
+			intendedMainHand ? "main" : "off",
+			event.isLeftVRController ? "LEFT" : "RIGHT");
+		EquipOriginalItemViaIntentPipeline(player, originalForm, intendedMainHand, event.isLeftVRController);
+		return true;
+	}
+
+	static void OnSwapDropWeaponHandEvent(const SwapDropAndHoldReduxAPI::WeaponHandEvent& event)
+	{
+		if (event.eventType != SwapDropAndHoldReduxAPI::kWeaponGrabEquipped &&
+			event.eventType != SwapDropAndHoldReduxAPI::kSwapPullComplete &&
+			event.eventType != SwapDropAndHoldReduxAPI::kTriggerHoldDropped)
+		{
+			return;
+		}
+
+		TESForm* form = LookupFormByID(event.weaponFormID);
+		if (!form)
+		{
+			return;
+		}
+
+		const bool isProxy = IsManaged2HProxyForm(event.weaponFormID);
+		TESObjectWEAP* weapon = DYNAMIC_CAST(form, TESForm, TESObjectWEAP);
+		const bool is2HType = weapon &&
+			(weapon->gameData.type == TESObjectWEAP::GameData::kType_TwoHandSword ||
+				weapon->gameData.type == TESObjectWEAP::GameData::kType_TwoHandAxe);
+
+		if (!isProxy && !is2HType)
+		{
+			return;
+		}
+
+		const char* action = "unknown";
+		if (event.eventType == SwapDropAndHoldReduxAPI::kWeaponGrabEquipped)
+		{
+			action = "grab equip";
+		}
+		else if (event.eventType == SwapDropAndHoldReduxAPI::kSwapPullComplete)
+		{
+			action = "cross-body swap";
+		}
+		else if (event.eventType == SwapDropAndHoldReduxAPI::kTriggerHoldDropped)
+		{
+			action = "trigger-hold drop";
+		}
+
+		if (isProxy)
+		{
+			UInt32 originalFormId = GetActive2HProxyOriginalFormId(event.weaponFormID);
+			if (originalFormId == 0 && s_swapDropDroppedOriginalFormId != 0
+				&& event.weaponFormID == s_swapDropDroppedProxyFormId)
+			{
+				originalFormId = s_swapDropDroppedOriginalFormId;
+			}
+			TESForm* originalForm = originalFormId ? LookupFormByID(originalFormId) : nullptr;
+			LOG_INFO("Weapon Unlocked VR: [swapdrop] %s attempted on 2H PROXY %08X \"%s\" (original %08X \"%s\") - VR %s controller, dest game hand %s (src %s), ref %08X, pull %.1f",
+				action,
+				event.weaponFormID, GetFormName(form),
+				originalFormId, GetFormName(originalForm),
+				event.isLeftVRController ? "LEFT" : "RIGHT",
+				event.isLeftGameHand ? "LEFT" : "RIGHT",
+				event.sourceIsLeftGameHand ? "LEFT" : "RIGHT",
+				event.weaponRefID, event.pullSpeed);
+		}
+		else
+		{
+			LOG_INFO("Weapon Unlocked VR: [swapdrop] %s attempted on 2H weapon %08X \"%s\" - VR %s controller, dest game hand %s (src %s), ref %08X, pull %.1f",
+				action,
+				event.weaponFormID, GetFormName(form),
+				event.isLeftVRController ? "LEFT" : "RIGHT",
+				event.isLeftGameHand ? "LEFT" : "RIGHT",
+				event.sourceIsLeftGameHand ? "LEFT" : "RIGHT",
+				event.weaponRefID, event.pullSpeed);
+		}
+	}
+
+	void RegisterSwapDropAndHold2HLogging(SwapDropAndHoldReduxAPI::ISwapDropAndHoldReduxInterface001* api)
+	{
+		if (!api)
+		{
+			return;
+		}
+
+		static bool s_registered = false;
+		if (s_registered)
+		{
+			return;
+		}
+		s_registered = true;
+
+		api->AddWeaponGrabEquipInterceptCallback(OnSwapDropGrabEquipIntercept);
+		api->AddTriggerHoldDroppedCallback(OnSwapDropTriggerHoldDropped);
+		api->AddWeaponHandEventCallback(OnSwapDropWeaponHandEvent);
+		_MESSAGE("Weapon Unlocked VR: registered Swap Drop & Hold Redux 2H grab-equip / drop / swap intercept + logging.");
+	}
+
+	void TickGrabEquip2HDrawMaintenance()
+	{
+		TickGrabEquip2HDrawMaintenanceImpl();
 	}
 }

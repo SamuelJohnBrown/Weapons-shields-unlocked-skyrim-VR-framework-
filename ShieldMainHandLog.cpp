@@ -228,6 +228,20 @@ namespace BarebonesVR
 		// re-equip the stale cached one-handed item over a hand a proxy just owned.
 		bool s_lastOffHandWasProxy = false;
 
+		// While blocking with a main-hand proxy shield, off-hand spell casting switches to the manual
+		// pipeline from the first registered block until the proxy shield leaves.
+		bool s_proxyShieldOffManualCastArmed = false;
+
+		// While blocking with a real off-hand shield, main-hand spell casting switches to the manual
+		// pipeline from the first registered block until the main-hand spell leaves.
+		bool s_inOffHandRealShieldBlockingStance = false;
+		int s_offHandRealShieldBlockStanceStableCount = 0;
+		bool s_offHandShieldMainManualCastArmed = false;
+
+		// Last thing observed in the main hand: a readied spell or a one-handed weapon.
+		UInt32 s_lastMainHandSpellFormId = 0;
+		bool s_lastMainHandOccupantIsSpell = false;
+
 		// Mandatory frames to wait after the proxy reports worn before mutating inventory (~1.5s @ 60fps).
 		// This was previously a blind fixed delay and worked reliably; gating only on "proxy worn" with a
 		// handful of extra frames was far too fast and froze even on the first equip.
@@ -478,6 +492,36 @@ namespace BarebonesVR
 
 			outDown = (state.ulButtonPressed & equipMask) != 0 || state.rAxis[1].x > 0.5f;
 			return true;
+		}
+
+		// At equip-event time, read which VR controller is actively selecting (trigger, grip, etc.).
+		// Used when spellwheel or inventory menu intent was recorded on the wrong hand (e.g. stale
+		// off-hand wheel intent while the player confirms with the main-hand controller).
+		bool TryGetLiveVRControllerHand(bool& outIntendedMainHand)
+		{
+			bool leftDown = false;
+			bool rightDown = false;
+			GetControllerEquipButtonDown(true, leftDown);
+			GetControllerEquipButtonDown(false, rightDown);
+
+			if (leftDown != rightDown)
+			{
+				outIntendedMainHand = !IsOffHandVRController(leftDown);
+				return true;
+			}
+
+			bool leftTrigger = false;
+			bool rightTrigger = false;
+			GetControllerTrigger(true, leftTrigger);
+			GetControllerTrigger(false, rightTrigger);
+
+			if (leftTrigger != rightTrigger)
+			{
+				outIntendedMainHand = !IsOffHandVRController(leftTrigger);
+				return true;
+			}
+
+			return false;
 		}
 
 		void MarkSpellwheelActivity()
@@ -1498,6 +1542,7 @@ namespace BarebonesVR
 		// Defined later (after the task classes); schedules a weapon or spell to be equipped to the
 		// main or off hand a few frames later.
 		void ScheduleEquipWeaponToHand(UInt32 actorFormId, UInt32 formId, bool isSpell, bool toMainHand, int frames);
+		bool IsTwoHandedMeleeWeapon(TESForm* form);
 
 		// Called every physics frame. While the window is open, moves the shield mesh off the SHIELD
 		// bone onto the WEAPON bone the moment it first appears, then stops touching that skeleton.
@@ -2239,6 +2284,164 @@ namespace BarebonesVR
 			g_task->AddTask(new EquipWeaponToHandTask(actorFormId, formId, isSpell, toMainHand, frames));
 		}
 
+		SpellItem* GetOffHandSpell(Actor* actor)
+		{
+			if (!actor)
+			{
+				return nullptr;
+			}
+
+			const bool offHandIsLeftSlot = !IsMainHandLeftGameHand();
+			return offHandIsLeftSlot ? actor->leftHandSpell : actor->rightHandSpell;
+		}
+
+		SpellItem* GetMainHandSpell(Actor* actor)
+		{
+			if (!actor)
+			{
+				return nullptr;
+			}
+
+			const bool mainHandIsLeftSlot = IsMainHandLeftGameHand();
+			return mainHandIsLeftSlot ? actor->leftHandSpell : actor->rightHandSpell;
+		}
+
+		SpellItem* GetHandSpell(Actor* actor, bool mainHand)
+		{
+			return mainHand ? GetMainHandSpell(actor) : GetOffHandSpell(actor);
+		}
+
+		bool OffHandHasRealShield(Actor* actor)
+		{
+			if (!actor)
+			{
+				return false;
+			}
+
+			const bool offHandIsLeftSlot = !IsMainHandLeftGameHand();
+			return IsShield(actor->GetEquippedObject(offHandIsLeftSlot));
+		}
+
+		bool MainHandHasEquippedWeapon(Actor* actor)
+		{
+			if (!actor)
+			{
+				return false;
+			}
+
+			const bool mainHandIsLeftSlot = IsMainHandLeftGameHand();
+			TESForm* mainForm = actor->GetEquippedObject(mainHandIsLeftSlot);
+			if (!mainForm || mainForm->formType != kFormType_Weapon)
+			{
+				return false;
+			}
+
+			if (mainForm->formID == GetProxyWeaponFormId() || IsManaged2HProxyForm(mainForm->formID))
+			{
+				return false;
+			}
+
+			return !IsTwoHandedMeleeWeapon(mainForm);
+		}
+
+		bool OffHandHasEquippedWeapon(Actor* actor)
+		{
+			if (!actor)
+			{
+				return false;
+			}
+
+			const bool offHandIsLeftSlot = !IsMainHandLeftGameHand();
+			TESForm* offForm = actor->GetEquippedObject(offHandIsLeftSlot);
+			if (!offForm || offForm->formType != kFormType_Weapon)
+			{
+				return false;
+			}
+
+			if (offForm->formID == GetProxyWeaponFormId() || IsManaged2HProxyForm(offForm->formID))
+			{
+				return false;
+			}
+
+			if (IsShield(offForm))
+			{
+				return false;
+			}
+
+			return !IsTwoHandedMeleeWeapon(offForm);
+		}
+
+		bool ProxyShieldOffHandManualCastEligibleImpl(Actor* actor)
+		{
+			if (!actor || s_activeShieldFormId == 0 || OffHandHasEquippedWeapon(actor))
+			{
+				return false;
+			}
+
+			if (!s_lastOffHandIsSpell)
+			{
+				return false;
+			}
+
+			return GetOffHandSpell(actor) != nullptr;
+		}
+
+		void DisarmProxyShieldOffHandManualCastImpl()
+		{
+			if (!s_proxyShieldOffManualCastArmed)
+			{
+				return;
+			}
+
+			s_proxyShieldOffManualCastArmed = false;
+			StopProxyShieldOffHandManualCast();
+			LOG_INFO("Weapon Unlocked VR: [block+spell] proxy shield manual off-hand casting disarmed -> vanilla casting restored");
+		}
+
+		bool OffHandShieldMainHandManualCastMaintainEligibleImpl(Actor* actor)
+		{
+			if (!actor || s_activeShieldFormId != 0 || MainHandHasEquippedWeapon(actor))
+			{
+				return false;
+			}
+
+			return s_lastMainHandOccupantIsSpell;
+		}
+
+		bool OffHandShieldMainHandManualCastCanCastImpl(Actor* actor)
+		{
+			return OffHandShieldMainHandManualCastMaintainEligibleImpl(actor)
+				&& GetMainHandSpell(actor) != nullptr;
+		}
+
+		bool OffHandShieldMainHandManualCastArmEligibleImpl(Actor* actor)
+		{
+			if (!OffHandShieldMainHandManualCastCanCastImpl(actor))
+			{
+				return false;
+			}
+
+			return OffHandHasRealShield(actor);
+		}
+
+		// Legacy name used by the block poll for first-block arming.
+		bool OffHandShieldMainHandManualCastEligibleImpl(Actor* actor)
+		{
+			return OffHandShieldMainHandManualCastArmEligibleImpl(actor);
+		}
+
+		void DisarmOffHandShieldMainHandManualCastImpl()
+		{
+			if (!s_offHandShieldMainManualCastArmed)
+			{
+				return;
+			}
+
+			s_offHandShieldMainManualCastArmed = false;
+			StopOffHandShieldMainHandManualCast();
+			LOG_INFO("Weapon Unlocked VR: [block+spell] off-hand shield manual main-hand casting disarmed -> vanilla casting restored");
+		}
+
 		// On game load, any proxy weapon left sitting in the player's inventory from a previous
 		// session is a leftover (the proxy is only ever a transient stand-in for a shield). Wait a
 		// short settle window for the save to finish loading, then strip it out.
@@ -2351,6 +2554,8 @@ namespace BarebonesVR
 			// The shield's enchantment was granted to the player as a constant-effect ability while
 			// the proxy was held; remove it now that the shield is being put away.
 			RemoveProxyEnchantSpellFromPlayer();
+
+			DisarmProxyShieldOffHandManualCastImpl();
 
 			LOG_INFO("Weapon Unlocked VR: [inv] HandleProxyWeaponUnequipped -> scheduling restore of shield %08X, remove proxy", shieldFormId);
 			g_task->AddTask(new RestoreShieldTask(actor->formID, GetProxyWeaponFormId(), shieldFormId, 30));
@@ -2486,10 +2691,17 @@ namespace BarebonesVR
 				Cancel2HProxyPendingStow(m_proxyFormId);
 
 				TESObjectREFR* actorRef = DYNAMIC_CAST(actor, Actor, TESObjectREFR);
-				if (actorRef && !IsItemInInventory(actor, originalForm))
+				if (actorRef)
 				{
-					AddItemToInventory(actorRef, originalForm, 1, true);
-					LOG_INFO("Weapon Unlocked VR: [throw] catch re-equip: restored original %08X to inventory for pipeline", m_originalFormId);
+					if (RestoreSoftHidden2HWeapon(actor, m_originalFormId))
+					{
+						LOG_INFO("Weapon Unlocked VR: [throw] catch re-equip: un-hid soft-hidden original %08X for pipeline", m_originalFormId);
+					}
+					else if (!IsItemInInventory(actor, originalForm))
+					{
+						AddItemToInventory(actorRef, originalForm, 1, true);
+						LOG_INFO("Weapon Unlocked VR: [throw] catch re-equip: restored original %08X to inventory for pipeline", m_originalFormId);
+					}
 				}
 
 				BeginProxyThrowReEquipRedirect(m_proxyFormId);
@@ -2705,6 +2917,32 @@ namespace BarebonesVR
 			// fires (after the 2H proxy is actually in the off hand), so we never race the conversion.
 			s_reseatShieldPending = true;
 			LOG_INFO("Weapon Unlocked VR: [reseat] keeping shield - will re-seat to main hand once off-hand 2H proxy settles");
+		}
+
+		// Main-hand 2H equip while a proxy shield is active: swap the shield out (restore the real
+		// shield, remove the proxy from inventory). Cancels any stale off-hand-2H re-seat that would
+		// otherwise leave the proxy dummy orphaned in inventory.
+		void NotifyMainHand2HEquipStowShieldImpl(Actor* actor)
+		{
+			if (!actor || s_activeShieldFormId == 0)
+			{
+				return;
+			}
+
+			if (s_reseatShieldPending || s_reseatScheduled)
+			{
+				LOG_INFO("Weapon Unlocked VR: [inv] main-hand 2H swap -> cancelling pending shield re-seat (off-hand 2H combo aborted)");
+			}
+
+			s_reseatShieldPending = false;
+			s_reseatScheduled = false;
+			s_reparentExclude3rd = nullptr;
+			s_reparentExclude1st = nullptr;
+			s_offHand2HModelBasename.clear();
+			s_pendingProxyStow = false;
+
+			LOG_INFO("Weapon Unlocked VR: [inv] main-hand 2H swap -> stowing proxy shield (original %08X)", s_activeShieldFormId);
+			HandleProxyWeaponUnequipped(actor);
 		}
 
 		// Called by the 2H module once the OFF-hand 2H proxy is actually equipped in the off hand. Now it
@@ -3176,16 +3414,14 @@ namespace BarebonesVR
 			float axisDotZ = 0.0f;
 		};
 
-		BlockingStanceMetrics ComputeBlockingStanceMetrics(PlayerCharacter* player)
+		BlockingStanceMetrics ComputeBlockingStanceMetricsForNode(
+			PlayerCharacter* player,
+			NiAVObject* weaponNode,
+			bool useDualWieldFaceAxis)
 		{
 			BlockingStanceMetrics m;
 
 			NiAVObject* hmd = GetPlayerVRNode(player, PlayerCharacter::kNode_HmdNode);
-			const bool mainHandIsLeft = IsMainHandLeftGameHand();
-			const UInt32 weaponNodeIdx = mainHandIsLeft
-				? PlayerCharacter::kNode_LeftMeleeWeaponOffsetNode
-				: PlayerCharacter::kNode_RightMeleeWeaponOffsetNode;
-			NiAVObject* weaponNode = GetPlayerVRNode(player, weaponNodeIdx);
 			if (!hmd || !weaponNode)
 			{
 				return m;
@@ -3210,7 +3446,7 @@ namespace BarebonesVR
 			// overrides for the stance detection only (no visual change) when an off-hand weapon present.
 			int useFaceAxis = blockFaceAxis;
 			int useFaceSign = blockFaceAxisSign;
-			if (OffHandHasRealWeapon(player))
+			if (useDualWieldFaceAxis)
 			{
 				if (blockFaceAxisDualWield >= 0)
 				{
@@ -3242,6 +3478,156 @@ namespace BarebonesVR
 			return m;
 		}
 
+		BlockingStanceMetrics ComputeBlockingStanceMetrics(PlayerCharacter* player)
+		{
+			const bool mainHandIsLeft = IsMainHandLeftGameHand();
+			const UInt32 weaponNodeIdx = mainHandIsLeft
+				? PlayerCharacter::kNode_LeftMeleeWeaponOffsetNode
+				: PlayerCharacter::kNode_RightMeleeWeaponOffsetNode;
+			NiAVObject* weaponNode = GetPlayerVRNode(player, weaponNodeIdx);
+			return ComputeBlockingStanceMetricsForNode(player, weaponNode, OffHandHasRealWeapon(player));
+		}
+
+		BlockingStanceMetrics ComputeOffHandRealShieldBlockingMetrics(PlayerCharacter* player)
+		{
+			const bool offHandIsLeft = !IsMainHandLeftGameHand();
+			UInt32 nodeIdx = offHandIsLeft
+				? PlayerCharacter::kNode_LeftShieldOffsetNode
+				: PlayerCharacter::kNode_RightShieldOffsetNode;
+			NiAVObject* shieldNode = GetPlayerVRNode(player, nodeIdx);
+			if (!shieldNode)
+			{
+				nodeIdx = offHandIsLeft
+					? PlayerCharacter::kNode_LeftMeleeWeaponOffsetNode
+					: PlayerCharacter::kNode_RightMeleeWeaponOffsetNode;
+				shieldNode = GetPlayerVRNode(player, nodeIdx);
+			}
+			return ComputeBlockingStanceMetricsForNode(player, shieldNode, false);
+		}
+
+		void PollOffHandRealShieldBlockingStance()
+		{
+			PlayerCharacter* player = *g_thePlayer;
+			if (!player)
+			{
+				return;
+			}
+
+			if (player->IsDead(1))
+			{
+				if (s_inOffHandRealShieldBlockingStance)
+				{
+					s_inOffHandRealShieldBlockingStance = false;
+					s_offHandRealShieldBlockStanceStableCount = 0;
+				}
+				DisarmOffHandShieldMainHandManualCastImpl();
+				return;
+			}
+
+			// Main-hand proxy shield uses its own block poll + off-hand manual casting.
+			if (s_activeShieldFormId != 0)
+			{
+				if (s_inOffHandRealShieldBlockingStance)
+				{
+					s_inOffHandRealShieldBlockingStance = false;
+					s_offHandRealShieldBlockStanceStableCount = 0;
+				}
+				return;
+			}
+
+			if (!OffHandHasRealShield(player))
+			{
+				if (s_inOffHandRealShieldBlockingStance)
+				{
+					s_inOffHandRealShieldBlockingStance = false;
+					s_offHandRealShieldBlockStanceStableCount = 0;
+					LOG_INFO("Weapon Unlocked VR: [block+spell] off-hand shield gone, no longer blocking");
+				}
+				return;
+			}
+
+			const bool spellComboArmEligible = OffHandShieldMainHandManualCastArmEligibleImpl(player);
+
+			// Only track blocking stance when the main hand's last occupant was a spell (never weapons).
+			if (!spellComboArmEligible && !s_offHandShieldMainManualCastArmed)
+			{
+				if (s_inOffHandRealShieldBlockingStance)
+				{
+					s_inOffHandRealShieldBlockingStance = false;
+					s_offHandRealShieldBlockStanceStableCount = 0;
+				}
+				return;
+			}
+
+			const BlockingStanceMetrics m = ComputeOffHandRealShieldBlockingMetrics(player);
+			if (!m.valid)
+			{
+				return;
+			}
+
+			bool poseDesired;
+			if (s_inOffHandRealShieldBlockingStance)
+			{
+				const bool stillForward = m.facing >= blockExitFaceThreshold;
+				const bool stillHeldOut = m.forwardDist >= blockExitForwardDistance;
+				const bool stillRaised = m.verticalDist <= blockExitVerticalDistance;
+				poseDesired = stillForward && stillHeldOut && stillRaised;
+			}
+			else
+			{
+				const bool held = (m.forwardDist >= blockMinForwardDistance) && (m.verticalDist <= blockMaxVerticalDistance);
+				const bool faceForward = m.facing >= blockFaceForwardThreshold;
+				poseDesired = held && faceForward;
+			}
+
+			// Real off-hand shields use vanilla blocking; the engine's IsBlocking may latch before our
+			// VR pose thresholds do (shield node axis differs from the main-hand proxy). Accept either.
+			const bool engineBlocking = GetIsBlockingMode(player) && player->actorState.IsWeaponDrawn();
+			const bool desired = poseDesired || engineBlocking;
+
+			if (blockStanceDebug != 0)
+			{
+				const auto nowT = std::chrono::steady_clock::now();
+				if (nowT - s_lastBlockDebugLog >= std::chrono::seconds(3))
+				{
+					s_lastBlockDebugLog = nowT;
+					_MESSAGE(
+						"Weapon Unlocked VR: [block+spell] off-shield fwdDist=%.1f vert=%.1f facing=%.2f | inStance=%d desired=%d",
+						m.forwardDist, m.verticalDist, m.facing,
+						s_inOffHandRealShieldBlockingStance ? 1 : 0, desired ? 1 : 0);
+				}
+			}
+
+			if (desired == s_inOffHandRealShieldBlockingStance)
+			{
+				s_offHandRealShieldBlockStanceStableCount = 0;
+				return;
+			}
+
+			const int needed = blockStanceStabilityFrames > 0 ? blockStanceStabilityFrames : 1;
+			if (++s_offHandRealShieldBlockStanceStableCount < needed)
+			{
+				return;
+			}
+
+			s_offHandRealShieldBlockStanceStableCount = 0;
+			s_inOffHandRealShieldBlockingStance = desired;
+
+			if (desired)
+			{
+				LOG_INFO("Weapon Unlocked VR: [block+spell] off-hand shield blocking stance entered");
+				if (!s_offHandShieldMainManualCastArmed && spellComboArmEligible)
+				{
+					s_offHandShieldMainManualCastArmed = true;
+					LOG_INFO("Weapon Unlocked VR: [block+spell] off-hand shield block -> manual main-hand casting armed");
+				}
+			}
+			else
+			{
+				LOG_INFO("Weapon Unlocked VR: [block+spell] off-hand shield blocking stance ended");
+			}
+		}
+
 		void PollBlockingStance()
 		{
 			PlayerCharacter* player = *g_thePlayer;
@@ -3259,6 +3645,8 @@ namespace BarebonesVR
 					s_inBlockingStance = false;
 					s_blockStanceStableCount = 0;
 				}
+				DisarmProxyShieldOffHandManualCastImpl();
+				DisarmOffHandShieldMainHandManualCastImpl();
 				DrivePhysicalBlock(player, false);
 				return;
 			}
@@ -3272,9 +3660,14 @@ namespace BarebonesVR
 					s_blockStanceStableCount = 0;
 					LOG_INFO("Weapon Unlocked VR: shield no longer facing forward, no longer in a blocking stance");
 				}
+				DisarmProxyShieldOffHandManualCastImpl();
 				DrivePhysicalBlock(player, false);
 				return;
 			}
+
+			DisarmOffHandShieldMainHandManualCastImpl();
+
+			const bool spellComboEligible = ProxyShieldOffHandManualCastEligibleImpl(player);
 
 			const BlockingStanceMetrics m = ComputeBlockingStanceMetrics(player);
 			if (!m.valid)
@@ -3340,6 +3733,11 @@ namespace BarebonesVR
 			if (desired)
 			{
 				LOG_INFO("Weapon Unlocked VR: shield facing forward in blocking stance");
+				if (!s_proxyShieldOffManualCastArmed && spellComboEligible)
+				{
+					s_proxyShieldOffManualCastArmed = true;
+					LOG_INFO("Weapon Unlocked VR: [block+spell] proxy shield block -> manual off-hand casting armed");
+				}
 			}
 			else
 			{
@@ -3739,6 +4137,47 @@ namespace BarebonesVR
 		// Continuously remembers the weapon OR spell currently held in the off hand. The off-hand
 		// slot is the opposite of the main hand (constant, decided by left-handed mode). We never
 		// clear the cache when the slot empties, so it holds the LAST thing that was in the off hand.
+		void UpdateLastMainHandOccupant()
+		{
+			PlayerCharacter* player = *g_thePlayer;
+			if (!player)
+			{
+				return;
+			}
+
+			const bool mainHandIsLeftSlot = IsMainHandLeftGameHand();
+
+			SpellItem* mainHandSpell = mainHandIsLeftSlot ? player->leftHandSpell : player->rightHandSpell;
+			if (mainHandSpell)
+			{
+				s_lastMainHandSpellFormId = mainHandSpell->formID;
+				s_lastMainHandOccupantIsSpell = true;
+				return;
+			}
+
+			TESForm* mainHandForm = player->GetEquippedObject(mainHandIsLeftSlot);
+			if (mainHandForm && mainHandForm->formType == kFormType_Weapon)
+			{
+				// Off-hand 2H proxies (and our main-hand proxy shield) can mirror into the opposite
+				// slot; that must not clear spell tracking while manual casting stays armed.
+				if (mainHandForm->formID == GetProxyWeaponFormId() || IsManaged2HProxyForm(mainHandForm->formID))
+				{
+					return;
+				}
+
+				if (!IsTwoHandedMeleeWeapon(mainHandForm))
+				{
+					s_lastMainHandOccupantIsSpell = false;
+					s_lastMainHandSpellFormId = 0;
+				}
+				return;
+			}
+
+			// Main hand empty - the readied spell was unequipped.
+			s_lastMainHandOccupantIsSpell = false;
+			s_lastMainHandSpellFormId = 0;
+		}
+
 		void UpdateLastOffHandWeapon()
 		{
 			PlayerCharacter* player = *g_thePlayer;
@@ -3871,6 +4310,7 @@ namespace BarebonesVR
 			}
 
 			if (trace) FreezeTrace("t%llu > UpdateLastOffHandWeapon", tk);
+			UpdateLastMainHandOccupant();
 			UpdateLastOffHandWeapon();
 			if (trace) FreezeTrace("t%llu > UpdateProxyWeaponCollision", tk);
 			UpdateProxyWeaponCollision();
@@ -3886,6 +4326,8 @@ namespace BarebonesVR
 			ScheduleShieldSceneGraphWork();
 			if (trace) FreezeTrace("t%llu > PollBlockingStance", tk);
 			PollBlockingStance();
+			if (trace) FreezeTrace("t%llu > PollOffHandRealShieldBlockingStance", tk);
+			PollOffHandRealShieldBlockingStance();
 			if (trace) FreezeTrace("t%llu > Poll2HWeaponBlockingStance", tk);
 			Poll2HWeaponBlockingStance();
 			if (trace) FreezeTrace("t%llu > Poll2HWeaponMainHandWithOffHandSpell", tk);
@@ -3904,6 +4346,7 @@ namespace BarebonesVR
 		// (render / 3D attach), not the physics step.
 		void OnHiggsPostVrikPostHiggs()
 		{
+			TickGrabEquip2HDrawMaintenance();
 			if (s_traceFramesLeft > 0)
 			{
 				FreezeTrace("t%llu POST-physics marker (havok step + VRIK/HIGGS completed)", s_traceTick);
@@ -4114,22 +4557,7 @@ namespace BarebonesVR
 			return true;
 		}
 
-		if (HasFreshSpellwheelHandIntent(SpellwheelHandIntent::MainHand))
-		{
-			ClearSpellwheelHandIntent();
-			outIntendedMainHand = true;
-			return true;
-		}
-		if (HasFreshSpellwheelHandIntent(SpellwheelHandIntent::OffHand))
-		{
-			ClearSpellwheelHandIntent();
-			outIntendedMainHand = false;
-			return true;
-		}
-
-		// Fallback: equipped straight from the inventory/menu. Inventory pauses the game, so our
-		// per-frame poll cannot run; read the controllers directly now and attribute the equip to
-		// whichever one the player is pressing. Main-hand controller => main-hand equip.
+		// Inventory / favorites menu (game pauses - poll cannot run; read controllers now).
 		if (IsEquipMenuOpen())
 		{
 			bool leftDown = false;
@@ -4154,6 +4582,35 @@ namespace BarebonesVR
 			{
 				outIntendedMainHand = !IsOffHandVRController(menuIsLeftVR);
 				outFromMenu = true;
+				ClearSpellwheelHandIntent();
+				LOG_INFO("Weapon Unlocked VR: [menu] equip intent -> %s hand (VR controller %s)",
+					outIntendedMainHand ? "main" : "off", menuIsLeftVR ? "LEFT" : "RIGHT");
+				return true;
+			}
+		}
+
+		// Spellwheel: live controller at equip time beats stale wheel intent (e.g. off-hand wheel
+		// intent still fresh while the player confirms a main-hand swap from the main wheel menu).
+		if (HasRecentSpellwheelActivity())
+		{
+			if (TryGetLiveVRControllerHand(outIntendedMainHand))
+			{
+				ClearSpellwheelHandIntent();
+				LOG_INFO("Weapon Unlocked VR: [spellwheel] live controller at equip -> %s hand",
+					outIntendedMainHand ? "main" : "off");
+				return true;
+			}
+
+			if (HasFreshSpellwheelHandIntent(SpellwheelHandIntent::MainHand))
+			{
+				ClearSpellwheelHandIntent();
+				outIntendedMainHand = true;
+				return true;
+			}
+			if (HasFreshSpellwheelHandIntent(SpellwheelHandIntent::OffHand))
+			{
+				ClearSpellwheelHandIntent();
+				outIntendedMainHand = false;
 				return true;
 			}
 		}
@@ -4164,6 +4621,11 @@ namespace BarebonesVR
 	bool ResolveEquipHandIntent(bool& outIntendedMainHand, bool& outFromMenu)
 	{
 		return ResolveEquipHandIntentForForm(0, outIntendedMainHand, outFromMenu);
+	}
+
+	bool VRControllerIsOffHand(bool isLeftVRController)
+	{
+		return IsOffHandVRController(isLeftVRController);
 	}
 
 	void SetShoulderHolsterDrawEquipIntent(bool isLeftVRController, UInt32 formId)
@@ -4312,6 +4774,11 @@ namespace BarebonesVR
 		NotifyOffHand2HEquipKeepShieldImpl();
 	}
 
+	void NotifyMainHand2HEquipStowShield(Actor* actor)
+	{
+		NotifyMainHand2HEquipStowShieldImpl(actor);
+	}
+
 	void NotifyOffHand2HProxyReady(const char* twoHandModelPath)
 	{
 		NotifyOffHand2HProxyReadyImpl(twoHandModelPath);
@@ -4349,6 +4816,14 @@ namespace BarebonesVR
 		s_lastOffHandWeaponName.clear();
 		s_lastOffHandIsSpell = false;
 		s_lastOffHandWasProxy = false;
+		s_proxyShieldOffManualCastArmed = false;
+		StopProxyShieldOffHandManualCast();
+		s_inOffHandRealShieldBlockingStance = false;
+		s_offHandRealShieldBlockStanceStableCount = 0;
+		s_offHandShieldMainManualCastArmed = false;
+		StopOffHandShieldMainHandManualCast();
+		s_lastMainHandSpellFormId = 0;
+		s_lastMainHandOccupantIsSpell = false;
 
 		// Drop our reparented-mesh references - the previous session's scene graph is gone. The
 		// reparent refresh below (if a proxy is still worn) re-tracks the fresh meshes.
@@ -4509,5 +4984,44 @@ namespace BarebonesVR
 	bool IsPlayerShieldForm(TESForm* form)
 	{
 		return IsShield(form);
+	}
+
+	bool IsOffHandShieldMainHandManualCastArmed()
+	{
+		return s_offHandShieldMainManualCastArmed;
+	}
+
+	bool OffHandShieldMainHandManualCastEligible(Actor* actor)
+	{
+		if (s_offHandShieldMainManualCastArmed)
+		{
+			return OffHandShieldMainHandManualCastMaintainEligibleImpl(actor);
+		}
+		return OffHandShieldMainHandManualCastArmEligibleImpl(actor);
+	}
+
+	bool IsOffHandRealShieldEquipped(Actor* actor)
+	{
+		return OffHandHasRealShield(actor);
+	}
+
+	void DisarmOffHandShieldMainHandManualCast()
+	{
+		DisarmOffHandShieldMainHandManualCastImpl();
+	}
+
+	bool IsProxyShieldOffHandManualCastArmed()
+	{
+		return s_proxyShieldOffManualCastArmed;
+	}
+
+	bool ProxyShieldOffHandManualCastEligible(Actor* actor)
+	{
+		return ProxyShieldOffHandManualCastEligibleImpl(actor);
+	}
+
+	void DisarmProxyShieldOffHandManualCast()
+	{
+		DisarmProxyShieldOffHandManualCastImpl();
 	}
 }

@@ -1,0 +1,4 @@
+LIBRARY	"Weapon Unlocked VR"
+EXPORTS
+SKSEPlugin_Query
+SKSEPlugin_Load

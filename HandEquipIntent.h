@@ -21,6 +21,10 @@ namespace BarebonesVR
 	// next equip event uses the same main/off-hand resolution as spellwheel orb intent.
 	void SetShoulderHolsterDrawEquipIntent(bool isLeftVRController, UInt32 formId);
 
+	// Maps a VR controller to main/off game hand, respecting left-handed mode. Same mapping the
+	// spellwheel / holster / menu intent resolution uses.
+	bool VRControllerIsOffHand(bool isLeftVRController);
+
 	// Equips the original item using the spellwheel/holster intent pipeline (proxy convert handlers).
 	void EquipOriginalItemViaIntentPipeline(Actor* actor, TESForm* originalForm, bool intendedMainHand, bool vrControllerIsLeft);
 

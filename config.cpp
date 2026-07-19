@@ -85,6 +85,7 @@ namespace BarebonesVR {
 
     int diagSkipShieldModelSwap = 0;
     int diagSkip2HModelSwap = 0;
+    int disableMoreHud = 1;
 
     static int ParseIntOr(const std::string& s, int fallback)
     {
@@ -253,6 +254,13 @@ namespace BarebonesVR {
 
                         if (variableName == "SkipShieldModelSwap") { diagSkipShieldModelSwap = ParseIntOr(variableValueStr, diagSkipShieldModelSwap); }
                         else if (variableName == "Skip2HModelSwap") { diagSkip2HModelSwap = ParseIntOr(variableValueStr, diagSkip2HModelSwap); }
+                    }
+                    else if (currentSection == "Compatibility")
+                    {
+                        std::string variableName;
+                        std::string variableValueStr = GetConfigSettingsStringValue(line, variableName);
+
+                        if (variableName == "DisableMoreHUD") { disableMoreHud = ParseIntOr(variableValueStr, disableMoreHud); }
                     }
                 } 
             }

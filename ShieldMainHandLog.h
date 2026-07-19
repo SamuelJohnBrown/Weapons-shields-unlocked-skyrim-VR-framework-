@@ -26,6 +26,9 @@ namespace BarebonesVR
 	// the proxy shield to the main hand so the player keeps shield (main) + 2H weapon (off).
 	void NotifyOffHand2HEquipKeepShield();
 
+	// Main-hand 2H equip while a proxy shield is active: stow the shield (restore original, remove proxy).
+	void NotifyMainHand2HEquipStowShield(Actor* actor);
+
 	// Called by the 2H module once the OFF-hand 2H proxy is actually equipped in the off hand, so the
 	// shield module can re-seat the proxy shield to the main hand without racing the 2H conversion.
 	// twoHandModelPath is the off-hand weapon's mesh path, used to tell the 2H mesh apart from the
@@ -53,4 +56,17 @@ namespace BarebonesVR
 
 	// Completes a deferred proxy stow restore after a throw removal delay.
 	void CompleteShieldProxyStowRestore(Actor* actor);
+
+	// Off-hand real shield + main-hand spell: manual casting is armed from the first block and stays
+	// active until the main-hand spell is unequipped (off-hand shield/weapon changes do not disarm).
+	bool IsOffHandShieldMainHandManualCastArmed();
+	bool OffHandShieldMainHandManualCastEligible(Actor* actor);
+	bool IsOffHandRealShieldEquipped(Actor* actor);
+	void DisarmOffHandShieldMainHandManualCast();
+
+	// Main-hand proxy shield + off-hand spell: manual casting is armed from the first block and stays
+	// active until the proxy shield is unequipped (not when blocking ends).
+	bool IsProxyShieldOffHandManualCastArmed();
+	bool ProxyShieldOffHandManualCastEligible(Actor* actor);
+	void DisarmProxyShieldOffHandManualCast();
 }
