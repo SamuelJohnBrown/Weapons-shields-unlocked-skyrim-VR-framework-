@@ -144,6 +144,17 @@ namespace BarebonesVR
 
 		HolsterSuppressEntry s_holsterSuppress;
 
+		// Swap Drop trigger-hold drop: the proxy unequip looks like a throw (fast controller motion
+		// during the hold), but SDHR already PlaceAtMe'd the world drop. Suppress throw handling so
+		// we don't arm delayed restore / catch re-equip and race SDHR's inventory purge.
+		struct SwapDropDropSuppress
+		{
+			UInt32 proxyFormId = 0;
+			std::chrono::steady_clock::time_point until{};
+		};
+
+		SwapDropDropSuppress s_swapDropDropSuppress;
+
 		struct PendingThrowProxyRestore
 		{
 			UInt32 proxyFormId = 0;
@@ -155,6 +166,8 @@ namespace BarebonesVR
 		};
 
 		PendingThrowProxyRestore s_pendingThrowRestore;
+
+		void ResetThrowBurst(HandThrowMotion& motion);
 
 		bool IsWithinProxyThrowCatchWindow()
 		{
@@ -235,6 +248,45 @@ namespace BarebonesVR
 				return false;
 			}
 			return formId == 0 || s_holsterSuppress.formId == 0 || s_holsterSuppress.formId == formId;
+		}
+
+		bool IsSwapDropDropSuppressActive(UInt32 proxyFormId)
+		{
+			if (s_swapDropDropSuppress.proxyFormId == 0)
+			{
+				return false;
+			}
+			if (std::chrono::steady_clock::now() > s_swapDropDropSuppress.until)
+			{
+				s_swapDropDropSuppress = SwapDropDropSuppress{};
+				return false;
+			}
+			return proxyFormId == 0 || s_swapDropDropSuppress.proxyFormId == proxyFormId;
+		}
+
+		void DoNotifySwapDropTriggerHoldDrop(UInt32 proxyFormId)
+		{
+			if (proxyFormId == 0)
+			{
+				return;
+			}
+
+			if (s_pendingThrowRestore.proxyFormId == proxyFormId)
+			{
+				s_pendingThrowRestore = PendingThrowProxyRestore{};
+				LOG_INFO("Weapon Unlocked VR: [throw] SDHR trigger-hold drop cancelled false throw pending for proxy %08X",
+					proxyFormId);
+			}
+
+			s_swapDropDropSuppress.proxyFormId = proxyFormId;
+			s_swapDropDropSuppress.until = std::chrono::steady_clock::now()
+				+ std::chrono::milliseconds(weaponThrowCorrelateWindowMs > 0 ? weaponThrowCorrelateWindowMs : 500);
+
+			ResetThrowBurst(s_leftHand);
+			ResetThrowBurst(s_rightHand);
+
+			LOG_INFO("Weapon Unlocked VR: [throw] SDHR trigger-hold drop owns proxy %08X - throw detect suppressed",
+				proxyFormId);
 		}
 
 		bool HasQualifiedThrowBurst(bool vrControllerIsLeft, const std::chrono::steady_clock::time_point& now)
@@ -406,6 +458,16 @@ namespace BarebonesVR
 
 				if (IsModTriggeredProxyUnequip(evn->baseObject))
 				{
+					return kEvent_Continue;
+				}
+
+				// SDHR trigger-hold drop unequips the proxy with a fast hold motion that looks like a
+				// throw. If SDHR already claimed this drop (or is about to via a just-fired suppress),
+				// do not arm the delayed throw restore path.
+				if (IsSwapDropDropSuppressActive(evn->baseObject))
+				{
+					LOG_INFO("Weapon Unlocked VR: [throw] ignoring proxy unequip %08X - SDHR trigger-hold drop owns it",
+						evn->baseObject);
 					return kEvent_Continue;
 				}
 
@@ -587,6 +649,11 @@ namespace BarebonesVR
 	void CancelProxyThrowUnequipPending(UInt32 proxyFormId)
 	{
 		DoCancelProxyThrowUnequipPending(proxyFormId);
+	}
+
+	void NotifySwapDropTriggerHoldDrop(UInt32 proxyFormId)
+	{
+		DoNotifySwapDropTriggerHoldDrop(proxyFormId);
 	}
 
 	bool QueryProxyThrowCatchReEquip(

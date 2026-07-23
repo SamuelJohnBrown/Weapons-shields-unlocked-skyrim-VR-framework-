@@ -19,6 +19,10 @@ namespace BarebonesVR
 	// Clears a pending throw restore (e.g. proxy was re-equipped before the delay expired).
 	void CancelProxyThrowUnequipPending(UInt32 proxyFormId);
 
+	// SDHR trigger-hold drop owns this unequip: cancel any false throw classification for the proxy
+	// and suppress throw detection briefly so delayed restore / catch re-equip cannot race the drop.
+	void NotifySwapDropTriggerHoldDrop(UInt32 proxyFormId);
+
 	// True when equippedFormId is the proxy or original from a throw still inside ProxyRemovalDelayMs.
 	bool QueryProxyThrowCatchReEquip(
 		UInt32 equippedFormId,

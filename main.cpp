@@ -136,6 +136,7 @@ namespace BarebonesVR
 			{
 				_MESSAGE("Got Swap Drop & Hold Redux interface. Buildnumber: %u", g_swapDropApi->GetBuildNumber());
 				BarebonesVR::RegisterSwapDropAndHold2HLogging(g_swapDropApi);
+				BarebonesVR::RegisterSwapDropAndHoldShieldLogging(g_swapDropApi);
 			}
 		}
 

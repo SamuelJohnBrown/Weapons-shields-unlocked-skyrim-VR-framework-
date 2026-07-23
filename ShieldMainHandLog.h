@@ -5,6 +5,11 @@
 class TESForm;
 class Actor;
 
+namespace SwapDropAndHoldReduxAPI
+{
+	struct ISwapDropAndHoldReduxInterface001;
+}
+
 namespace BarebonesVR
 {
 	void SetupShieldMainHandLog();
@@ -69,4 +74,8 @@ namespace BarebonesVR
 	bool IsProxyShieldOffHandManualCastArmed();
 	bool ProxyShieldOffHandManualCastEligible(Actor* actor);
 	void DisarmProxyShieldOffHandManualCast();
+
+	// Registers Swap Drop & Hold Redux callbacks for proxy-shield grab-equip, trigger-hold drop,
+	// and cross-body swap into the main hand. Safe to call with nullptr.
+	void RegisterSwapDropAndHoldShieldLogging(SwapDropAndHoldReduxAPI::ISwapDropAndHoldReduxInterface001* api);
 }

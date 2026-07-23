@@ -7,6 +7,7 @@
 #include "2hWeaponsEitherHand.h"
 #include "ShoulderHolster.h"
 #include "WeaponThrowDetect.h"
+#include "swapdropandholdreduxinterface001.h"
 
 #include "skse64/GameData.h"
 #include "skse64/GameEvents.h"
@@ -2113,6 +2114,14 @@ namespace BarebonesVR
 			{
 			}
 
+			void Reschedule()
+			{
+				if (g_task)
+				{
+					g_task->AddTask(new RestoreShieldTask(m_actorFormId, m_proxyFormId, m_shieldFormId, m_framesLeft));
+				}
+			}
+
 			virtual void Run() override
 			{
 				TESForm* actorForm = LookupFormByID(m_actorFormId);
@@ -2124,23 +2133,54 @@ namespace BarebonesVR
 
 				TESForm* proxyForm = LookupFormByID(m_proxyFormId);
 
-				// Guaranteed settle plus a not-worn check, so we never remove the proxy on the same
-				// frame it is finishing its unequip transition (which can hang the game).
-				if (m_framesLeft > 0 && proxyForm && IsItemWorn(actor, proxyForm))
+				// Brief settle so we don't act on the same frame the unequip transition finishes (can
+				// hang the game). We used to also wait for the proxy to be UNWORN, but when the engine
+				// auto-re-equips the proxy to the now-empty main hand it stays worn forever during any
+				// worn-gated wait - and skipping removal leaves both proxy and shield in inventory, or
+				// force-stripping worn extras corrupts equip state and hard-freezes on the next equip.
+				// Same pattern as the 2H RestoreWeaponTask fix.
+				if (m_framesLeft > 0)
 				{
 					--m_framesLeft;
-					if (g_task)
-					{
-						g_task->AddTask(new RestoreShieldTask(m_actorFormId, m_proxyFormId, m_shieldFormId, m_framesLeft));
-					}
+					Reschedule();
 					return;
 				}
 
 				TESObjectREFR* actorRef = DYNAMIC_CAST(actor, Actor, TESObjectREFR);
 				TESForm* shieldForm = LookupFormByID(m_shieldFormId);
 
-				if (proxyForm && !IsItemWorn(actor, proxyForm))
+				if (proxyForm)
 				{
+					// If auto-re-equip put the proxy back on a hand, unequip it and remove it from
+					// inventory IN THE SAME FRAME. Do NOT wait for the worn flag to clear here.
+					if (IsItemWorn(actor, proxyForm))
+					{
+						EquipManager* equipMan = EquipManager::GetSingleton();
+						ExtraContainerChanges* cc = static_cast<ExtraContainerChanges*>(
+							actor->extraData.GetByType(kExtraData_ContainerChanges));
+						BaseExtraList* prl = nullptr;
+						BaseExtraList* pll = nullptr;
+						if (cc && cc->data)
+						{
+							InventoryEntryData* pe = cc->data->FindItemEntry(proxyForm);
+							if (pe)
+							{
+								pe->GetExtraWornBaseLists(&prl, &pll);
+							}
+						}
+						if (equipMan && prl)
+						{
+							++s_internalProxyUnequipExpected;
+							CALL_MEMBER_FN(equipMan, UnequipItem)(actor, proxyForm, prl, 1, GetRightHandSlot(), true, true, true, false, nullptr);
+						}
+						if (equipMan && pll)
+						{
+							++s_internalProxyUnequipExpected;
+							CALL_MEMBER_FN(equipMan, UnequipItem)(actor, proxyForm, pll, 1, GetLeftHandSlot(), true, true, true, false, nullptr);
+						}
+						LOG_INFO("Weapon Unlocked VR: [inv] restore: proxy %08X was re-worn (auto-equip) - unequipped before removal", m_proxyFormId);
+					}
+
 					LOG_INFO("Weapon Unlocked VR: [inv] restore: removing proxy %08X from inventory", m_proxyFormId);
 					RemoveItemFromInventory(actorRef, proxyForm, 1, true);
 				}
@@ -2492,6 +2532,34 @@ namespace BarebonesVR
 
 				const bool wasWorn = IsItemWorn(actor, proxyForm);
 				TESObjectREFR* actorRef = DYNAMIC_CAST(actor, Actor, TESObjectREFR);
+
+				if (wasWorn)
+				{
+					EquipManager* equipMan = EquipManager::GetSingleton();
+					ExtraContainerChanges* cc = static_cast<ExtraContainerChanges*>(
+						actor->extraData.GetByType(kExtraData_ContainerChanges));
+					BaseExtraList* prl = nullptr;
+					BaseExtraList* pll = nullptr;
+					if (cc && cc->data)
+					{
+						InventoryEntryData* pe = cc->data->FindItemEntry(proxyForm);
+						if (pe)
+						{
+							pe->GetExtraWornBaseLists(&prl, &pll);
+						}
+					}
+					if (equipMan && prl)
+					{
+						++s_internalProxyUnequipExpected;
+						CALL_MEMBER_FN(equipMan, UnequipItem)(actor, proxyForm, prl, 1, GetRightHandSlot(), true, true, true, false, nullptr);
+					}
+					if (equipMan && pll)
+					{
+						++s_internalProxyUnequipExpected;
+						CALL_MEMBER_FN(equipMan, UnequipItem)(actor, proxyForm, pll, 1, GetLeftHandSlot(), true, true, true, false, nullptr);
+					}
+					LOG_INFO("Weapon Unlocked VR: [load] stray proxy %08X was worn - unequipped before removal", m_proxyFormId);
+				}
 
 				// The proxy is a transient stand-in whose runtime name/model don't survive a hard load,
 				// so the only reliable record of the real shield is the form id we persisted to the
@@ -4538,6 +4606,276 @@ namespace BarebonesVR
 		private:
 			ShieldEquipEventHandler() = default;
 		};
+
+		// ---- Swap Drop & Hold Redux integration (proxy shield) ------------------------------------
+		UInt32 s_swapDropShieldDroppedRefId = 0;
+		UInt32 s_swapDropShieldDroppedProxyFormId = 0;
+		UInt32 s_swapDropShieldDroppedOriginalFormId = 0;
+
+		void ClearSwapDropShieldDroppedMapping()
+		{
+			s_swapDropShieldDroppedRefId = 0;
+			s_swapDropShieldDroppedProxyFormId = 0;
+			s_swapDropShieldDroppedOriginalFormId = 0;
+		}
+
+		bool IsProxyShieldWeaponForm(UInt32 formId)
+		{
+			const UInt32 proxyFormId = GetProxyWeaponFormId();
+			return proxyFormId != 0 && formId == proxyFormId;
+		}
+
+		const char* GetSafeFormNameForLog(TESForm* form)
+		{
+			if (!form)
+			{
+				return "<unnamed>";
+			}
+
+			TESFullName* fullName = DYNAMIC_CAST(form, TESForm, TESFullName);
+			const char* name = fullName ? fullName->GetName() : nullptr;
+			return (name && name[0]) ? name : "<unnamed>";
+		}
+
+		bool ResolveSwapDropShieldOriginalForm(
+			const SwapDropAndHoldReduxAPI::WeaponHandEvent& event,
+			TESForm*& outOriginalForm)
+		{
+			outOriginalForm = nullptr;
+
+			UInt32 originalFormId = event.weaponFormID;
+			if (IsProxyShieldWeaponForm(event.weaponFormID))
+			{
+				originalFormId = GetActiveShieldProxyOriginalFormId();
+				if (originalFormId == 0
+					&& s_swapDropShieldDroppedOriginalFormId != 0
+					&& (event.weaponFormID == s_swapDropShieldDroppedProxyFormId
+						|| (event.weaponRefID != 0 && event.weaponRefID == s_swapDropShieldDroppedRefId)))
+				{
+					originalFormId = s_swapDropShieldDroppedOriginalFormId;
+				}
+				if (originalFormId == 0)
+				{
+					originalFormId = s_persistedShieldFormId;
+				}
+				if (originalFormId == 0)
+				{
+					return false;
+				}
+			}
+
+			TESForm* form = LookupFormByID(originalFormId);
+			if (!form || !IsShield(form))
+			{
+				return false;
+			}
+
+			outOriginalForm = form;
+			return true;
+		}
+
+		bool PrepareDroppedProxyShieldInventoryForGrabEquip(
+			Actor* actor,
+			UInt32 proxyFormId,
+			TESForm* originalForm)
+		{
+			TESObjectREFR* actorRef = actor ? DYNAMIC_CAST(actor, Actor, TESObjectREFR) : nullptr;
+			if (!actor || !actorRef || !originalForm)
+			{
+				return false;
+			}
+
+			TESForm* proxyForm = proxyFormId ? LookupFormByID(proxyFormId) : nullptr;
+			if (proxyForm && IsItemInInventory(actor, proxyForm))
+			{
+				RemoveItemFromInventory(actorRef, proxyForm, 1, true);
+				LOG_INFO("Weapon Unlocked VR: [swapdrop][shield] re-grab of dropped proxy %08X - removed proxy from inventory before original pipeline",
+					proxyFormId);
+			}
+
+			if (!IsItemInInventory(actor, originalForm))
+			{
+				AddItemToInventory(actorRef, originalForm, 1, true);
+				LOG_INFO("Weapon Unlocked VR: [swapdrop][shield] re-grab of dropped proxy - added original shield %08X to inventory for pipeline",
+					originalForm->formID);
+			}
+
+			return true;
+		}
+
+		void OnSwapDropShieldTriggerHoldDropped(const SwapDropAndHoldReduxAPI::WeaponHandEvent& event)
+		{
+			if (event.eventType != SwapDropAndHoldReduxAPI::kTriggerHoldDropped)
+			{
+				return;
+			}
+
+			if (!IsProxyShieldWeaponForm(event.weaponFormID))
+			{
+				return;
+			}
+
+			PlayerCharacter* player = *g_thePlayer;
+			if (!player)
+			{
+				return;
+			}
+
+			// Hold-drop motion often looks like a throw; cancel false throw pending / suppress throw detect.
+			NotifySwapDropTriggerHoldDrop(event.weaponFormID);
+
+			// Cancel deferred stow restore (would put the real shield back -> inventory duplicate).
+			// Shield convert already RemoveItem'd the original; do not touch inventory here.
+			s_pendingProxyStow = false;
+			s_pendingShieldEquip = false;
+			s_pendingMenuEquip = false;
+
+			const UInt32 originalFormId = (s_activeShieldFormId != 0)
+				? s_activeShieldFormId
+				: s_persistedShieldFormId;
+
+			s_swapDropShieldDroppedRefId = event.weaponRefID;
+			s_swapDropShieldDroppedProxyFormId = event.weaponFormID;
+			s_swapDropShieldDroppedOriginalFormId = originalFormId;
+			s_activeShieldFormId = 0;
+
+			LOG_INFO("Weapon Unlocked VR: [swapdrop][shield] trigger-hold drop of PROXY %08X - stow cancelled, original %08X (world drop ref %08X)",
+				event.weaponFormID, originalFormId, event.weaponRefID);
+		}
+
+		bool OnSwapDropShieldGrabEquipIntercept(const SwapDropAndHoldReduxAPI::WeaponHandEvent& event)
+		{
+			if (event.eventType != SwapDropAndHoldReduxAPI::kWeaponGrabEquipped &&
+				event.eventType != SwapDropAndHoldReduxAPI::kSwapPullComplete)
+			{
+				return false;
+			}
+
+			TESForm* originalForm = nullptr;
+			if (!ResolveSwapDropShieldOriginalForm(event, originalForm))
+			{
+				return false;
+			}
+
+			const bool isSwap = event.eventType == SwapDropAndHoldReduxAPI::kSwapPullComplete;
+			const bool isProxyGrab = IsProxyShieldWeaponForm(event.weaponFormID);
+
+			// Real shield grabbed with the off-hand controller: leave vanilla off-hand equip alone.
+			if (!isSwap && !isProxyGrab && VRControllerIsOffHand(event.isLeftVRController))
+			{
+				return false;
+			}
+
+			// Cross-body swap that lands the shield in the off hand: vanilla is fine.
+			if (isSwap && VRControllerIsOffHand(event.isLeftVRController))
+			{
+				return false;
+			}
+
+			if (GetActiveShieldProxyOriginalFormId() == originalForm->formID)
+			{
+				return false;
+			}
+
+			const bool fromDroppedProxy = isProxyGrab
+				&& s_swapDropShieldDroppedOriginalFormId == originalForm->formID
+				&& (event.weaponFormID == s_swapDropShieldDroppedProxyFormId
+					|| (event.weaponRefID != 0 && event.weaponRefID == s_swapDropShieldDroppedRefId));
+
+			PlayerCharacter* player = *g_thePlayer;
+			if (!player)
+			{
+				return false;
+			}
+
+			if (fromDroppedProxy)
+			{
+				if (!PrepareDroppedProxyShieldInventoryForGrabEquip(player, event.weaponFormID, originalForm))
+				{
+					return false;
+				}
+				ClearSwapDropShieldDroppedMapping();
+			}
+
+			const char* action = isSwap
+				? "cross-body swap"
+				: (fromDroppedProxy ? "grab equip (dropped proxy)" : "grab equip");
+
+			LOG_INFO("Weapon Unlocked VR: [swapdrop][shield] intercepting %s for original shield %08X -> spellwheel/holster proxy pipeline (main hand, VR %s)",
+				action,
+				originalForm->formID,
+				event.isLeftVRController ? "LEFT" : "RIGHT");
+
+			// Proxy shields always convert to the main hand regardless of which controller grabbed.
+			EquipOriginalItemViaIntentPipeline(player, originalForm, true, event.isLeftVRController);
+			return true;
+		}
+
+		void OnSwapDropShieldWeaponHandEvent(const SwapDropAndHoldReduxAPI::WeaponHandEvent& event)
+		{
+			if (event.eventType != SwapDropAndHoldReduxAPI::kWeaponGrabEquipped &&
+				event.eventType != SwapDropAndHoldReduxAPI::kSwapPullComplete &&
+				event.eventType != SwapDropAndHoldReduxAPI::kTriggerHoldDropped)
+			{
+				return;
+			}
+
+			TESForm* form = LookupFormByID(event.weaponFormID);
+			if (!form)
+			{
+				return;
+			}
+
+			const bool isProxy = IsProxyShieldWeaponForm(event.weaponFormID);
+			const bool isShieldItem = isProxy || IsShield(form);
+			if (!isShieldItem)
+			{
+				return;
+			}
+
+			const char* action = "unknown";
+			if (event.eventType == SwapDropAndHoldReduxAPI::kWeaponGrabEquipped)
+			{
+				action = "grab equip";
+			}
+			else if (event.eventType == SwapDropAndHoldReduxAPI::kSwapPullComplete)
+			{
+				action = "cross-body swap";
+			}
+			else if (event.eventType == SwapDropAndHoldReduxAPI::kTriggerHoldDropped)
+			{
+				action = "trigger-hold drop";
+			}
+
+			if (isProxy)
+			{
+				UInt32 originalFormId = GetActiveShieldProxyOriginalFormId();
+				if (originalFormId == 0 && s_swapDropShieldDroppedOriginalFormId != 0
+					&& event.weaponFormID == s_swapDropShieldDroppedProxyFormId)
+				{
+					originalFormId = s_swapDropShieldDroppedOriginalFormId;
+				}
+				TESForm* originalForm = originalFormId ? LookupFormByID(originalFormId) : nullptr;
+				LOG_INFO("Weapon Unlocked VR: [swapdrop][shield] %s attempted on PROXY %08X \"%s\" (original %08X \"%s\") - VR %s controller, dest game hand %s (src %s), ref %08X, pull %.1f",
+					action,
+					event.weaponFormID, GetSafeFormNameForLog(form),
+					originalFormId, GetSafeFormNameForLog(originalForm),
+					event.isLeftVRController ? "LEFT" : "RIGHT",
+					event.isLeftGameHand ? "LEFT" : "RIGHT",
+					event.sourceIsLeftGameHand ? "LEFT" : "RIGHT",
+					event.weaponRefID, event.pullSpeed);
+			}
+			else
+			{
+				LOG_INFO("Weapon Unlocked VR: [swapdrop][shield] %s attempted on shield %08X \"%s\" - VR %s controller, dest game hand %s (src %s), ref %08X, pull %.1f",
+					action,
+					event.weaponFormID, GetSafeFormNameForLog(form),
+					event.isLeftVRController ? "LEFT" : "RIGHT",
+					event.isLeftGameHand ? "LEFT" : "RIGHT",
+					event.sourceIsLeftGameHand ? "LEFT" : "RIGHT",
+					event.weaponRefID, event.pullSpeed);
+			}
+		}
 	}
 
 	// Shared with other equip handlers (e.g. greatswords). Mirrors the hand detection the shield
@@ -4918,6 +5256,26 @@ namespace BarebonesVR
 			GreatswordResetPersisted();
 			ShoulderHolsterResetPersisted();
 		}
+	}
+
+	void RegisterSwapDropAndHoldShieldLogging(SwapDropAndHoldReduxAPI::ISwapDropAndHoldReduxInterface001* api)
+	{
+		if (!api)
+		{
+			return;
+		}
+
+		static bool s_registered = false;
+		if (s_registered)
+		{
+			return;
+		}
+		s_registered = true;
+
+		api->AddWeaponGrabEquipInterceptCallback(OnSwapDropShieldGrabEquipIntercept);
+		api->AddTriggerHoldDroppedCallback(OnSwapDropShieldTriggerHoldDropped);
+		api->AddWeaponHandEventCallback(OnSwapDropShieldWeaponHandEvent);
+		_MESSAGE("Weapon Unlocked VR: registered Swap Drop & Hold Redux shield grab-equip / drop / swap intercept + logging.");
 	}
 
 	void RegisterShieldSerialization(SKSESerializationInterface* serialization, PluginHandle pluginHandle)

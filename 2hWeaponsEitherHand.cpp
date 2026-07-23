@@ -3536,7 +3536,15 @@ namespace BarebonesVR
 			}
 		}
 
-		if (!IsItemInInventory(actor, originalForm))
+		// Drop leaves the original soft-hidden (countDelta=0) or moreHUD-suppressed rather than
+		// RemoveItem'ing it (that CTDs in PlayerCharacter_Update). Un-hide that entry for the pipeline
+		// instead of AddItem'ing a second copy over it.
+		if (RestoreHiddenInventoryEntry(actor, originalForm))
+		{
+			LOG_INFO("Weapon Unlocked VR: [swapdrop] re-grab of dropped 2H proxy - restored soft-hidden/suppressed original %08X for pipeline",
+				originalForm->formID);
+		}
+		else if (!IsItemInInventory(actor, originalForm))
 		{
 			AddItemToInventory(actorRef, originalForm, 1, true);
 			LOG_INFO("Weapon Unlocked VR: [swapdrop] re-grab of dropped 2H proxy - added original %08X to inventory for pipeline",
@@ -3565,48 +3573,26 @@ namespace BarebonesVR
 			return;
 		}
 
-		// Cancel the deferred stow restore that would put the soft-hidden original back in inventory.
+		// Hold-drop motion often looks like a throw; cancel any false throw pending and suppress
+		// throw detect so delayed restore / catch re-equip cannot race this drop.
+		NotifySwapDropTriggerHoldDrop(event.weaponFormID);
+
+		// Cancel the deferred stow restore that would put the soft-hidden original back in inventory
+		// (that was the inventory-duplicate bug). Do NOT RemoveItem the soft-hidden original here:
+		// destroying that InventoryEntryData while PlayerCharacter_Update still holds worn/extra
+		// pointers CTDs (AV @ ~0x1 / 0x14 with the original weapon on the stack). Leave it
+		// soft-hidden/suppressed; re-grab restores it via PrepareDroppedProxyInventoryForGrabEquip.
 		w->pendingStow = false;
 
 		const UInt32 originalFormId = (w->activeFormId != 0) ? w->activeFormId : w->persistedFormId;
-		TESForm* originalForm = originalFormId ? LookupFormByID(originalFormId) : nullptr;
-		TESObjectREFR* actorRef = DYNAMIC_CAST(player, Actor, TESObjectREFR);
 
 		s_swapDropDroppedRefId = event.weaponRefID;
 		s_swapDropDroppedProxyFormId = event.weaponFormID;
 		s_swapDropDroppedOriginalFormId = originalFormId;
 		w->activeFormId = 0;
 
-		if (originalForm && actorRef)
-		{
-			// Soft-hidden (or moreHUD-suppressed) original must leave inventory - the weapon now exists
-			// as SDHR's world drop (proxy form with the original's mesh/name).
-			RestoreHiddenInventoryEntry(player, originalForm);
-			InventoryEntryData* entry = FindInventoryEntry(player, originalForm);
-			if (entry)
-			{
-				if (entry->countDelta <= 0)
-				{
-					entry->countDelta = 1;
-				}
-				const SInt32 count = entry->countDelta > 0 ? entry->countDelta : 1;
-				RemoveItemFromInventory(actorRef, originalForm, count, true);
-				LOG_INFO("Weapon Unlocked VR: [swapdrop] trigger-hold drop of 2H PROXY %08X - purged original %08X from inventory (world drop keeps the weapon, ref %08X)",
-					event.weaponFormID, originalFormId, event.weaponRefID);
-			}
-			else
-			{
-				LOG_INFO("Weapon Unlocked VR: [swapdrop] trigger-hold drop of 2H PROXY %08X - original %08X already absent from inventory (ref %08X)",
-					event.weaponFormID, originalFormId, event.weaponRefID);
-			}
-		}
-		else
-		{
-			LOG_INFO("Weapon Unlocked VR: [swapdrop] trigger-hold drop of 2H PROXY %08X - no original to purge (ref %08X)",
-				event.weaponFormID, event.weaponRefID);
-		}
-
-		RefreshPlayerInventoryView(player);
+		LOG_INFO("Weapon Unlocked VR: [swapdrop] trigger-hold drop of 2H PROXY %08X - stow cancelled, original %08X left soft-hidden/suppressed (world drop ref %08X)",
+			event.weaponFormID, originalFormId, event.weaponRefID);
 	}
 
 	static bool OnSwapDropGrabEquipIntercept(const SwapDropAndHoldReduxAPI::WeaponHandEvent& event)
