@@ -31,6 +31,7 @@
 #include <cmath>
 #include <cstring>
 #include <string>
+#include <vector>
 #include <algorithm>
 #include <cctype>
 #include <cstdio>
@@ -97,6 +98,33 @@ namespace BarebonesVR
 		{
 			s_traceFramesLeft = 1200;
 			FreezeTrace(">>> ARMED (%s)", reason);
+		}
+
+		// Frame counter for [equip] trace lines: incremented once per frame in the HIGGS
+		// post-VRIK/post-HIGGS callback (after the physics step), so "f<N>" lines from the physics
+		// callback, the SKSE task queue and the equip events can be ordered against each other.
+		unsigned long long s_equipFrame = 0;
+
+		// [Diagnostics] EquipTrace = 1: one line per step of the shield -> main-hand chain, written to
+		// the main log (flushed per line by Log) and, while the freeze tracer is armed, also to the
+		// freezetrace file so it interleaves with the per-tick breadcrumbs.
+		void EquipTrace(const char* fmt, ...)
+		{
+			if (!equipTrace)
+			{
+				return;
+			}
+			char body[1024];
+			va_list args;
+			va_start(args, fmt);
+			_vsnprintf_s(body, sizeof(body), _TRUNCATE, fmt, args);
+			va_end(args);
+
+			Log(LOGLEVEL_ERR, "Weapon Unlocked VR: [equip] f%llu t%lu %s", s_equipFrame, GetCurrentThreadId(), body);
+			if (s_traceFramesLeft > 0)
+			{
+				FreezeTrace("[equip] f%llu t%lu %s", s_equipFrame, GetCurrentThreadId(), body);
+			}
 		}
 
 		spellwheelPluginApi::ISpellWheelInterface001* s_spellwheelInterface = nullptr;
@@ -212,8 +240,8 @@ namespace BarebonesVR
 		// scene-graph deadlock that previously required keeping collision off for the proxy's whole
 		// lifetime was fixed by moving the reparent edits off the physics step; collision can now
 		// come back once the mesh has stopped moving.
-		constexpr int kCollisionReenableSettleFrames = 120;
-		int s_collisionReenableFramesLeft = kCollisionReenableSettleFrames;
+		// Settle length is [ShieldReparent] CollisionReenableFrames (default 120).
+		int s_collisionReenableFramesLeft = 120;
 		bool s_collisionReenabledForActiveShield = false;
 
 		// Last thing we observed held in the off hand - either a weapon or a hand spell. Tracked
@@ -836,17 +864,36 @@ namespace BarebonesVR
 		// separate STAT form (weapon->model) with its own model. In Skyrim VR the weapon you see in
 		// your hand is rendered from the 1st-person STAT model, so changing only texSwap never
 		// updated the visible mesh. We set both so it looks right from every viewpoint.
+		//
+		// Called twice per conversion (frame A in PrepareAndEquip, frame B in EquipProxyWeaponTask),
+		// both on the game thread. It is now idempotent - SetModelName is skipped when the form already
+		// carries this path, so the second call never swaps the model string again while the engine may
+		// be loading/attaching the proxy 3D - and guarded against re-entry.
+		bool s_applyingShieldModel = false;
+
+		bool ModelPathEquals(const char* current, const std::string& wanted)
+		{
+			return current && _stricmp(current, wanted.c_str()) == 0;
+		}
+
 		void ApplyShieldModelToProxyWeapon(TESObjectWEAP* weapon, const std::string& shieldModelPath, const std::string& shieldName)
 		{
 			if (!weapon)
 			{
 				return;
 			}
+			if (s_applyingShieldModel)
+			{
+				EquipTrace("ApplyShieldModel SKIPPED (re-entrant call while already applying)");
+				return;
+			}
+			s_applyingShieldModel = true;
 
 			if (diagSkipShieldModelSwap)
 			{
 				FreezeTrace("[gt] ApplyShieldModel SKIPPED (diag SkipShieldModelSwap=1)");
 				LOG_INFO("Weapon Unlocked VR: [diag] SkipShieldModelSwap=1 - proxy keeps native mesh (no shield NIF applied)");
+				EquipTrace("ApplyShieldModel skipped (SkipShieldModelSwap=1)");
 			}
 			else if (!shieldModelPath.empty())
 			{
@@ -854,14 +901,27 @@ namespace BarebonesVR
 				// shares the SHIELD bone with an off-hand 2H weapon mesh.
 				s_activeShieldModelBasename = ModelBasenameLower(shieldModelPath);
 
-				FreezeTrace("[gt] ApplyShieldModel SetModelName before (%s)", shieldModelPath.c_str());
-				weapon->texSwap.SetModelName(shieldModelPath.c_str());
-
-				if (weapon->model)
+				const bool worldSame = ModelPathEquals(weapon->texSwap.GetModelName(), shieldModelPath);
+				const bool firstPersonSame = !weapon->model || ModelPathEquals(weapon->model->texSwap.GetModelName(), shieldModelPath);
+				if (worldSame && firstPersonSame)
 				{
-					weapon->model->texSwap.SetModelName(shieldModelPath.c_str());
+					EquipTrace("ApplyShieldModel: model already '%s' - no change (weapon=%p)", shieldModelPath.c_str(), (void*)weapon);
 				}
-				FreezeTrace("[gt] ApplyShieldModel SetModelName after");
+				else
+				{
+					EquipTrace("ApplyShieldModel: SetModelName '%s' (weapon=%p worldSame=%d 1stSame=%d)",
+						shieldModelPath.c_str(), (void*)weapon, worldSame ? 1 : 0, firstPersonSame ? 1 : 0);
+					FreezeTrace("[gt] ApplyShieldModel SetModelName before (%s)", shieldModelPath.c_str());
+					if (!worldSame)
+					{
+						weapon->texSwap.SetModelName(shieldModelPath.c_str());
+					}
+					if (weapon->model && !firstPersonSame)
+					{
+						weapon->model->texSwap.SetModelName(shieldModelPath.c_str());
+					}
+					FreezeTrace("[gt] ApplyShieldModel SetModelName after");
+				}
 			}
 
 			// Make the proxy weapon display the real shield's name (inventory tooltip, etc.).
@@ -869,6 +929,8 @@ namespace BarebonesVR
 			{
 				weapon->fullName.name = BSFixedString(shieldName.c_str());
 			}
+
+			s_applyingShieldModel = false;
 		}
 
 		// Per-instance shield metadata we carry across to the proxy weapon so it behaves like the
@@ -1316,41 +1378,146 @@ namespace BarebonesVR
 		NiPointer<NiAVObject> s_reparentExclude3rd;
 		NiPointer<NiAVObject> s_reparentExclude1st;
 
-		// Moves the mesh hanging off the SHIELD bone onto the WEAPON bone within one skeleton.
-		// Returns true if a re-parent happened. trackedMesh is set to the mesh now living on WEAPON so
-		// it can be detached precisely on unequip.
-		bool ReparentShieldToWeapon(NiNode* skeletonRoot, NiPointer<NiAVObject>& trackedMesh, NiAVObject* excludeMesh = nullptr)
+		// ---- SHIELD -> WEAPON reparent (1.2.1 crash fix) ------------------------------------------
+		//
+		// Crash (v1.2, 2 of 7 equips): ACCESS_VIOLATION reading [null+0x280] in vanilla code called from
+		// HIGGS's PlayerCharacter_Update hook, right after the FIRST ShieldSceneGraphTask run, with our
+		// proxy weapon form in R15. On equips that did not crash, the first 1-2 task runs found no mesh
+		// yet and the move happened on run 2-3. So the crash happens exactly when the proxy 3D is
+		// already on the SHIELD bone the first time we look: we moved it (and cleared "orphans" off
+		// WEAPON) in the same frame the engine attached it, before the engine's own post-attach work
+		// for that item ran in the player update. The engine then looked the item up again and got null.
+		//
+		// Rules now enforced every run (ShieldSceneGraphTask, game thread, SKSE task queue):
+		//  1. Only act once the proxy is the item equipped in the main hand.
+		//  2. Only act while HIGGS weapon collision is OFF for that hand (else turn it off, retry).
+		//  3. The proxy mesh must sit unchanged on SHIELD for [ShieldReparent] StableFrames consecutive
+		//     runs (identity compared only - never dereferenced from a previous frame).
+		//  4. Bones and mesh are re-resolved by name every run and held by NiPointer while we work.
+		//  5. Orphan cleanup on WEAPON only removes nodes that are OUR proxy meshes (name carries the
+		//     proxy form id); anything else (a real weapon the engine is still unequipping) is left
+		//     alone. Removed nodes are kept alive for a while instead of freed on the spot.
+		//  6. Anything missing -> abort this run without touching the scene graph, retry next frame.
+
+		struct SkeletonReparentState
+		{
+			bool done = false;
+			uintptr_t candidateId = 0;  // identity of last run's candidate mesh; compared only, never dereferenced
+			int stableRuns = 0;
+		};
+		SkeletonReparentState s_reparentState3rd;
+		SkeletonReparentState s_reparentState1st;
+
+		// Nodes we removed from the scene graph (orphans / detached meshes), kept referenced for
+		// kRemovedNodeKeepAliveFrames so a raw pointer still held elsewhere can't dangle into freed
+		// memory. Pruned on every scene-graph run.
+		struct RemovedNode
+		{
+			NiPointer<NiAVObject> node;
+			unsigned long long removedAtFrame;
+		};
+		std::vector<RemovedNode> s_removedNodes;
+		constexpr unsigned long long kRemovedNodeKeepAliveFrames = 600;
+
+		void KeepRemovedNodeAlive(NiAVObject* node)
+		{
+			if (node)
+			{
+				RemovedNode r;
+				r.node = node;
+				r.removedAtFrame = s_equipFrame;
+				s_removedNodes.push_back(r);
+			}
+		}
+
+		void PruneRemovedNodes()
+		{
+			for (size_t i = 0; i < s_removedNodes.size();)
+			{
+				if (s_equipFrame - s_removedNodes[i].removedAtFrame >= kRemovedNodeKeepAliveFrames)
+				{
+					s_removedNodes.erase(s_removedNodes.begin() + i);
+				}
+				else
+				{
+					++i;
+				}
+			}
+		}
+
+		// Frames left before ProcessPendingReparentDetach may detach (set on proxy unequip), and the
+		// exact meshes to detach, snapshotted when the detach is scheduled. Snapshotting (instead of
+		// reading s_reparentedMesh* when the delay ends) means a NEW shield reparented during the delay
+		// can never be the one we detach.
+		int s_detachDelayRunsLeft = 0;
+		NiPointer<NiAVObject> s_pendingDetachMesh3rd;
+		NiPointer<NiAVObject> s_pendingDetachMesh1st;
+
+		enum class ReparentStep
+		{
+			Moved,          // mesh moved SHIELD -> WEAPON this run
+			Waiting,        // mesh present but not yet stable - retry next run
+			Missing,        // skeleton / bone / mesh not there - retry next run
+			Unsafe          // would corrupt the scene graph - retry next run
+		};
+
+		const char* ReparentStepName(ReparentStep s)
+		{
+			switch (s)
+			{
+			case ReparentStep::Moved: return "MOVED";
+			case ReparentStep::Waiting: return "waiting";
+			case ReparentStep::Missing: return "missing";
+			default: return "unsafe";
+			}
+		}
+
+		std::string ProxyIdNeedle()
+		{
+			char buf[16];
+			sprintf_s(buf, sizeof(buf), "%08x", GetProxyWeaponFormId());
+			return std::string(buf);
+		}
+
+		void ResetSkeletonCandidate(SkeletonReparentState& st)
+		{
+			st.candidateId = 0;
+			st.stableRuns = 0;
+		}
+
+		// One skeleton, one run. Never touches the scene graph unless every precondition holds.
+		ReparentStep StepSkeletonReparent(NiNode* skeletonRoot, SkeletonReparentState& st, NiPointer<NiAVObject>& trackedMesh, NiAVObject* excludeMesh, const char* which)
 		{
 			if (!skeletonRoot)
 			{
-				return false;
+				ResetSkeletonCandidate(st);
+				EquipTrace("reparent %s: skeleton root missing - retry", which);
+				return ReparentStep::Missing;
 			}
 
-			NiAVObject* shieldNode = FindNodeByNameCI(skeletonRoot, "SHIELD", 60);
-			NiNode* shieldAsNode = shieldNode ? shieldNode->GetAsNiNode() : nullptr;
-			if (!shieldAsNode || shieldAsNode->m_children.m_emptyRunStart == 0)
+			// Fresh lookups every run, held by NiPointer for the duration of this run.
+			NiPointer<NiAVObject> shieldObj(FindNodeByNameCI(skeletonRoot, "SHIELD", 60));
+			NiPointer<NiAVObject> weaponObj(FindNodeByNameCI(skeletonRoot, "WEAPON", 60));
+			NiNode* shieldAsNode = shieldObj.m_pObject ? shieldObj.m_pObject->GetAsNiNode() : nullptr;
+			NiNode* weaponAsNode = weaponObj.m_pObject ? weaponObj.m_pObject->GetAsNiNode() : nullptr;
+			if (!shieldAsNode || !weaponAsNode)
 			{
-				return false;
+				ResetSkeletonCandidate(st);
+				EquipTrace("reparent %s: bone missing (SHIELD=%p WEAPON=%p) - retry", which, (void*)shieldAsNode, (void*)weaponAsNode);
+				return ReparentStep::Missing;
 			}
 
-			// Pick which child of the SHIELD bone is the shield mesh to move to WEAPON. Normally there is
-			// only one child (the shield mesh). During a shield(main)+2H(off) combo the SHIELD bone holds
-			// BOTH the off-hand 2H weapon mesh (must stay) AND the shield mesh (must move).
-			//
-			// The engine names each held-weapon node "Weapon  (<FormID>)" - e.g. "Weapon  (29000D62)" for
-			// the shield proxy. That embedded form id is the only 100% reliable discriminator (model name
-			// and child ordering are not), so we identify the shield mesh as the child whose name contains
-			// the shield proxy's form id. Everything else (the off-hand 2H mesh) is left where it is.
-			const bool ambiguous = shieldAsNode->m_children.m_emptyRunStart > 1;
+			const std::string needle = ProxyIdNeedle();
 
-			char proxyIdBuf[16];
-			sprintf_s(proxyIdBuf, sizeof(proxyIdBuf), "%08x", GetProxyWeaponFormId());
-			const std::string shieldIdNeedle = proxyIdBuf;
-
-			NiAVObject* mesh = nullptr;
+			// Pick the shield mesh among SHIELD's children. The engine names each held-weapon node
+			// "Weapon  (<FormID>)", so the child whose subtree carries the proxy form id is the
+			// authoritative match. During a shield(main)+2H(off) re-seat SHIELD also holds the off-hand
+			// 2H mesh, which must stay - never fall back to "first child" when there is more than one.
+			const UInt16 childCount = shieldAsNode->m_children.m_emptyRunStart;
+			const bool ambiguous = childCount > 1;
 			NiAVObject* byFormId = nullptr;
 			NiAVObject* firstNonExclude = nullptr;
-			for (UInt16 i = 0; i < shieldAsNode->m_children.m_emptyRunStart; ++i)
+			for (UInt16 i = 0; i < childCount; ++i)
 			{
 				NiAVObject* child = shieldAsNode->m_children.m_data[i];
 				if (!child)
@@ -1361,7 +1528,7 @@ namespace BarebonesVR
 				{
 					LOG_INFO("Weapon Unlocked VR: [reparent] SHIELD child[%u] '%s'", i, child->m_name ? child->m_name : "(null)");
 				}
-				if (!byFormId && SubtreeNameContainsCI(child, shieldIdNeedle, 4))
+				if (!byFormId && SubtreeNameContainsCI(child, needle, 4))
 				{
 					byFormId = child;
 				}
@@ -1370,148 +1537,169 @@ namespace BarebonesVR
 					firstNonExclude = child;
 				}
 			}
+			NiPointer<NiAVObject> mesh(byFormId ? byFormId : (ambiguous ? nullptr : firstNonExclude));
+			NiAVObject* meshRaw = mesh.m_pObject;
 
-			// Form-id match is authoritative. Fall back to first non-excluded child only if the proxy node
-			// isn't named as expected (shouldn't happen) - and never move when ambiguous without a match,
-			// so we can't grab the 2H mesh by mistake; the poll will retry next frame.
-			if (byFormId)
+			if (!meshRaw)
 			{
-				mesh = byFormId;
-			}
-			else if (!ambiguous)
-			{
-				mesh = firstNonExclude;
-			}
-
-			if (!mesh)
-			{
-				return false;
-			}
-			if (ambiguous)
-			{
-				LOG_INFO("Weapon Unlocked VR: [reparent] selected '%s' as shield mesh (proxyId=%s)",
-					mesh->m_name ? mesh->m_name : "(null)", shieldIdNeedle.c_str());
+				ResetSkeletonCandidate(st);
+				// Nothing of ours on SHIELD yet. (We deliberately do NOT treat a proxy-named node already on
+				// WEAPON as "done": during a shield swap that is the previous shield's orphan, and the new
+				// mesh still has to be moved. If nothing ever appears, the window times out as before.)
+				EquipTrace("reparent %s: no proxy mesh on SHIELD %p yet (children=%u) - retry", which, (void*)shieldAsNode, childCount);
+				return ReparentStep::Missing;
 			}
 
-			NiAVObject* weaponNode = FindNodeByNameCI(skeletonRoot, "WEAPON", 60);
-			NiNode* weaponAsNode = weaponNode ? weaponNode->GetAsNiNode() : nullptr;
-			if (!weaponAsNode)
+			// Degenerate cases that would corrupt the scene graph (a node nested inside an already-moved
+			// mesh matched instead of the real bone). Skip - retry next run.
+			if (shieldAsNode == weaponAsNode || meshRaw == weaponObj.m_pObject || IsSameOrAncestor(meshRaw, weaponAsNode))
 			{
-				return false;
-			}
-
-			// Degenerate / dangerous cases that would corrupt the scene graph:
-			//  - SHIELD and WEAPON resolved to the same node, or
-			//  - the "mesh" we grabbed IS the weapon node, or
-			//  - the mesh is the weapon node's ancestor (attaching it under WEAPON makes a cycle).
-			// Any of these means FindNodeByNameCI matched a node nested inside an already-moved mesh
-			// instead of the real skeleton bone. Skip - re-parenting here is what hard-freezes the game.
-			if (shieldAsNode == weaponAsNode || mesh == weaponNode || IsSameOrAncestor(mesh, weaponAsNode))
-			{
+				ResetSkeletonCandidate(st);
 				LOG_INFO("Weapon Unlocked VR: [reparent] SKIPPED unsafe re-parent (would corrupt scene graph)");
-				return false;
+				EquipTrace("reparent %s: UNSAFE (SHIELD=%p WEAPON=%p mesh=%p) - retry", which, (void*)shieldAsNode, (void*)weaponAsNode, (void*)meshRaw);
+				return ReparentStep::Unsafe;
 			}
 
-			// Remove any stale shield meshes we parked on the WEAPON node during a PREVIOUS shield.
-			// When the engine swaps the proxy weapon it clears the SHIELD node (where it thinks the
-			// mesh lives) but leaves the copy we moved onto WEAPON orphaned. Those orphans keep live
-			// collision objects in the havok world; on the next physics step havok loops on them and
-			// the game hard-freezes (this is the "freeze on the 2nd shield" bug). While the proxy is
-			// the active main-hand item the WEAPON node should only ever hold our current shield mesh,
-			// so it is safe to detach everything that isn't the mesh we are about to (re)attach.
+			// Stability gate: the same mesh must be seen on SHIELD for StableFrames consecutive runs, so
+			// we never move it in the frame the engine attached it (before its post-attach work in the
+			// player update has run).
+			const uintptr_t id = reinterpret_cast<uintptr_t>(meshRaw);
+			if (id == st.candidateId)
+			{
+				++st.stableRuns;
+			}
+			else
+			{
+				st.candidateId = id;
+				st.stableRuns = 1;
+			}
+			const int needRuns = shieldReparentStableFrames > 1 ? shieldReparentStableFrames : 1;
+			if (st.stableRuns < needRuns)
+			{
+				EquipTrace("reparent %s: mesh %p on SHIELD %p stable %d/%d - waiting", which, (void*)mesh.m_pObject, (void*)shieldAsNode, st.stableRuns, needRuns);
+				return ReparentStep::Waiting;
+			}
+
+			// Orphan cleanup: remove only OUR stale proxy meshes from WEAPON (left there by a previous
+			// shield - their leftover havok collision was the old "freeze on 2nd shield"). Never remove
+			// anything else: a real weapon on WEAPON is one the engine is still unequipping.
 			for (int i = static_cast<int>(weaponAsNode->m_children.m_emptyRunStart) - 1; i >= 0; --i)
 			{
-				NiAVObject* existing = weaponAsNode->m_children.m_data[i];
-				if (existing && existing != mesh)
+				NiPointer<NiAVObject> existingHold(weaponAsNode->m_children.m_data[i]);
+				NiAVObject* existing = existingHold.m_pObject;
+				if (!existing || existing == meshRaw)
 				{
-					NiPointer<NiAVObject> holdOld(existing);
-					FreezeTrace("    [reparent] orphan-cleanup RemoveChild before (existing=%p)", (void*)existing);
-					weaponAsNode->RemoveChild(existing);
-					FreezeTrace("    [reparent] orphan-cleanup RemoveChild after");
-					LOG_INFO("Weapon Unlocked VR: [reparent] removed stale shield mesh from WEAPON node (orphan cleanup)");
+					continue;
 				}
+				if (!SubtreeNameContainsCI(existing, needle, 4))
+				{
+					EquipTrace("reparent %s: WEAPON child %p '%s' is not ours - left alone", which, (void*)existing,
+						existing->m_name ? existing->m_name : "(null)");
+					continue;
+				}
+				EquipTrace("reparent %s: orphan cleanup RemoveChild %p from WEAPON %p", which, (void*)existing, (void*)weaponAsNode);
+				FreezeTrace("    [reparent] orphan-cleanup RemoveChild before (existing=%p)", (void*)existing);
+				KeepRemovedNodeAlive(existing);
+				weaponAsNode->RemoveChild(existing);
+				FreezeTrace("    [reparent] orphan-cleanup RemoveChild after");
+				LOG_INFO("Weapon Unlocked VR: [reparent] removed stale shield mesh from WEAPON node (orphan cleanup)");
 			}
 
-			// Already where we want it - nothing to do (also avoids needless detach/attach churn).
-			if (mesh->m_parent == weaponAsNode)
+			// Final re-check right before the move.
+			if (meshRaw->m_parent != shieldAsNode)
 			{
-				trackedMesh = mesh;
-				return false;
+				ResetSkeletonCandidate(st);
+				EquipTrace("reparent %s: mesh %p parent changed to %p before move - retry", which, (void*)meshRaw, (void*)meshRaw->m_parent);
+				return ReparentStep::Waiting;
 			}
 
 			LOG_INFO("Weapon Unlocked VR: [reparent] moving '%s' SHIELD->WEAPON (shieldChildren=%u shieldBasename='%s' 2hBasename='%s')",
-				mesh->m_name ? mesh->m_name : "(null)", shieldAsNode->m_children.m_emptyRunStart,
+				meshRaw->m_name ? meshRaw->m_name : "(null)", childCount,
 				s_activeShieldModelBasename.c_str(), s_offHand2HModelBasename.c_str());
+			EquipTrace("reparent %s: MOVE mesh %p SHIELD %p -> WEAPON %p (stable %d runs)", which, (void*)meshRaw, (void*)shieldAsNode, (void*)weaponAsNode, st.stableRuns);
 
-			NiPointer<NiAVObject> hold(mesh);
-			FreezeTrace("    [reparent] SHIELD->WEAPON RemoveChild before (mesh=%p)", (void*)mesh);
-			shieldAsNode->RemoveChild(mesh);
+			FreezeTrace("    [reparent] SHIELD->WEAPON RemoveChild before (mesh=%p)", (void*)meshRaw);
+			shieldAsNode->RemoveChild(meshRaw);   // 'mesh' NiPointer keeps it alive across the move
 			FreezeTrace("    [reparent] AttachChild before");
-			weaponAsNode->AttachChild(mesh, true);
+			weaponAsNode->AttachChild(meshRaw, true);
 			FreezeTrace("    [reparent] AttachChild after; OrientShieldMesh");
-			OrientShieldMesh(mesh);
+			OrientShieldMesh(meshRaw);
 			FreezeTrace("    [reparent] done");
-			trackedMesh = mesh;
-			return true;
+			trackedMesh = meshRaw;
+			EquipTrace("reparent %s: move done (mesh parent=%p)", which, (void*)meshRaw->m_parent);
+			return ReparentStep::Moved;
 		}
 
-		// Detaches the exact meshes we parked on the WEAPON bone (set on proxy unequip). Runs on the
-		// HIGGS pre-physics step so the scene-graph edit happens on the same thread as the reparent.
+		// Detaches the exact meshes we parked on the WEAPON bone (set on proxy unequip). Runs from
+		// ShieldSceneGraphTask (game thread), and only after DetachDelayFrames runs so the engine has
+		// finished its own unequip of that item first.
 		void ProcessPendingReparentDetach()
 		{
 			if (!s_detachReparentedMeshesPending)
 			{
 				return;
 			}
+			if (s_detachDelayRunsLeft > 0)
+			{
+				EquipTrace("detach: waiting %d more run(s) after proxy unequip", s_detachDelayRunsLeft);
+				--s_detachDelayRunsLeft;
+				return;
+			}
 			s_detachReparentedMeshesPending = false;
 
 			auto detach = [](NiPointer<NiAVObject>& tracked, const char* which)
 			{
-				if (!tracked)
+				if (!tracked.m_pObject)
 				{
 					return;
 				}
-				NiNode* parent = tracked->m_parent;
+				NiAVObject* trackedRaw = tracked.m_pObject;
+				NiPointer<NiNode> parentHold(trackedRaw->m_parent);
+				NiNode* parent = parentHold.m_pObject;
 				if (parent)
 				{
-					FreezeTrace("    [detach] RemoveChild before (%s, tracked=%p)", which, (void*)tracked.m_pObject);
-					parent->RemoveChild(tracked);
+					EquipTrace("detach %s: RemoveChild mesh %p from %p", which, (void*)trackedRaw, (void*)parent);
+					FreezeTrace("    [detach] RemoveChild before (%s, tracked=%p)", which, (void*)trackedRaw);
+					KeepRemovedNodeAlive(trackedRaw);
+					parent->RemoveChild(trackedRaw);
 					FreezeTrace("    [detach] RemoveChild after (%s)", which);
 					LOG_INFO("Weapon Unlocked VR: [reparent] detached reparented shield mesh on proxy unequip (%s skeleton)", which);
 				}
+				else
+				{
+					EquipTrace("detach %s: mesh %p already has no parent - nothing to do", which, (void*)tracked.m_pObject);
+				}
 				tracked = nullptr;
 			};
-			detach(s_reparentedMesh3rd, "3rd");
-			detach(s_reparentedMesh1st, "1st");
+			detach(s_pendingDetachMesh3rd, "3rd");
+			detach(s_pendingDetachMesh1st, "1st");
 		}
 
-		// Per-skeleton "already moved this equip" flags. Once the shield mesh has been moved onto the
-		// WEAPON bone we STOP touching that skeleton - re-parenting every frame was a tug-of-war with
-		// the engine (which also manages the mesh) and is the per-frame model race behind the freezes.
-		bool s_reparentDone3rd = false;
-		bool s_reparentDone1st = false;
-
-		// Starts the per-frame re-parent window. Re-reads the INI once here so the orientation
-		// transform can still be tuned live (edit ini, re-equip, observe).
+		// Starts the re-parent window. Re-reads the INI once here so the orientation transform and
+		// the [ShieldReparent] timings can be tuned live (edit ini, re-equip, observe).
 		void BeginShieldReparentPolling(UInt32 actorFormId)
 		{
 			ArmTrace("BeginShieldReparentPolling");
 			loadConfig();
 			s_reparentActorFormId = actorFormId;
-			s_reparentDeadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(2000);
+			const int timeoutMs = shieldReparentTimeoutMs > 0 ? shieldReparentTimeoutMs : 2000;
+			s_reparentDeadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeoutMs);
 			s_reparentPending = true;
-			s_reparentDone3rd = false;
-			s_reparentDone1st = false;
+			s_reparentState3rd = SkeletonReparentState{};
+			s_reparentState1st = SkeletonReparentState{};
 
 			// Default: no off-hand mesh to skip. The re-seat path sets these AFTER calling this.
 			s_reparentExclude3rd = nullptr;
 			s_reparentExclude1st = nullptr;
 
 			// Re-arm the HIGGS weapon-collision settle countdown: collision stays off through this
-			// (re)equip's model-swap/reparent and comes back kCollisionReenableSettleFrames frames
-			// after the reparent finishes.
-			s_collisionReenableFramesLeft = kCollisionReenableSettleFrames;
+			// (re)equip's model-swap/reparent and comes back CollisionReenableFrames frames after the
+			// reparent finishes (or times out).
+			s_collisionReenableFramesLeft = shieldCollisionReenableFrames;
 			s_collisionReenabledForActiveShield = false;
+
+			EquipTrace("BeginShieldReparentPolling actor=%08X timeout=%dms stableFrames=%d collisionReenableFrames=%d",
+				actorFormId, timeoutMs, shieldReparentStableFrames, shieldCollisionReenableFrames);
 		}
 
 		// Defined later (after the task classes); schedules a weapon or spell to be equipped to the
@@ -1519,9 +1707,7 @@ namespace BarebonesVR
 		void ScheduleEquipWeaponToHand(UInt32 actorFormId, UInt32 formId, bool isSpell, bool toMainHand, int frames);
 		bool IsTwoHandedMeleeWeapon(TESForm* form);
 
-		// Called every physics frame. While the window is open, moves the shield mesh off the SHIELD
-		// bone onto the WEAPON bone the moment it first appears, then stops touching that skeleton.
-		// Polling ends as soon as both skeletons are done (or the safety deadline passes).
+		// Runs once per frame from ShieldSceneGraphTask (game thread) while the window is open.
 		void PollShieldReparent()
 		{
 			if (!s_reparentPending)
@@ -1531,6 +1717,10 @@ namespace BarebonesVR
 
 			if (std::chrono::steady_clock::now() > s_reparentDeadline)
 			{
+				EquipTrace("reparent: TIMEOUT - giving up cleanly (3rd done=%d stable=%d, 1st done=%d stable=%d); scene graph left as is",
+					s_reparentState3rd.done ? 1 : 0, s_reparentState3rd.stableRuns,
+					s_reparentState1st.done ? 1 : 0, s_reparentState1st.stableRuns);
+				LOG_INFO("Weapon Unlocked VR: [reparent] window timed out before the shield mesh settled - left unmoved");
 				s_reparentPending = false;
 				// Re-seat window is over; allow normal stows again.
 				s_reseatShieldPending = false;
@@ -1542,22 +1732,64 @@ namespace BarebonesVR
 			Actor* actor = actorForm ? DYNAMIC_CAST(actorForm, TESForm, Actor) : nullptr;
 			if (!player || !actor || actor != player)
 			{
+				EquipTrace("reparent: player/actor not available - retry");
 				return;
 			}
 
-			// Move once per skeleton, then leave it alone. ReparentShieldToWeapon returns true only
-			// when it actually performed a move (mesh present on SHIELD and safely moved to WEAPON).
-			if (!s_reparentDone3rd && ReparentShieldToWeapon(actor->GetNiNode(), s_reparentedMesh3rd, s_reparentExclude3rd))
+			// Gate 1: the proxy must actually be the main-hand item (equip processed), not just queued.
+			const bool mainHandIsLeftGameHand = IsMainHandLeftGameHand();
+			TESForm* mainHandForm = player->GetEquippedObject(mainHandIsLeftGameHand);
+			if (!mainHandForm || mainHandForm->formID != GetProxyWeaponFormId())
 			{
-				s_reparentDone3rd = true;
-			}
-			if (!s_reparentDone1st && ReparentShieldToWeapon(player->firstPersonSkeleton, s_reparentedMesh1st, s_reparentExclude1st))
-			{
-				s_reparentDone1st = true;
+				ResetSkeletonCandidate(s_reparentState3rd);
+				ResetSkeletonCandidate(s_reparentState1st);
+				EquipTrace("reparent: proxy not equipped in main hand yet (main=%08X) - retry", mainHandForm ? mainHandForm->formID : 0);
+				return;
 			}
 
-			if (s_reparentDone3rd && s_reparentDone1st)
+			// Gate 2: HIGGS weapon collision must be OFF for the proxy hand while we edit the mesh. If it
+			// isn't, turn it off now and retry next frame so a full physics step runs without it first.
+			// Only during a conversion (s_activeShieldFormId set): that is when UpdateProxyWeaponCollision
+			// keeps it off every physics step. On the load refresh nothing keeps it off, so forcing it
+			// here would just ping-pong with the restore; the old behaviour (no gate) applies there.
+			if (higgsInterface && s_activeShieldFormId != 0)
 			{
+				const bool mainHandVRisLeft = GameHandToVRController(mainHandIsLeftGameHand);
+				if (!higgsInterface->IsWeaponCollisionDisabled(mainHandVRisLeft))
+				{
+					higgsInterface->DisableWeaponCollision(mainHandVRisLeft);
+					s_proxyWeaponCollisionDisabled = true;
+					s_proxyCollisionHandIsLeft = mainHandVRisLeft;
+					ResetSkeletonCandidate(s_reparentState3rd);
+					ResetSkeletonCandidate(s_reparentState1st);
+					EquipTrace("reparent: HIGGS weapon collision was ON for proxy hand - disabled, retry next frame");
+					return;
+				}
+			}
+
+			// Move once per skeleton, then leave it alone.
+			if (!s_reparentState3rd.done)
+			{
+				const ReparentStep r = StepSkeletonReparent(actor->GetNiNode(), s_reparentState3rd, s_reparentedMesh3rd, s_reparentExclude3rd, "3rd");
+				s_reparentState3rd.done = (r == ReparentStep::Moved);
+				if (s_reparentState3rd.done)
+				{
+					EquipTrace("reparent 3rd: %s", ReparentStepName(r));
+				}
+			}
+			if (!s_reparentState1st.done)
+			{
+				const ReparentStep r = StepSkeletonReparent(player->firstPersonSkeleton, s_reparentState1st, s_reparentedMesh1st, s_reparentExclude1st, "1st");
+				s_reparentState1st.done = (r == ReparentStep::Moved);
+				if (s_reparentState1st.done)
+				{
+					EquipTrace("reparent 1st: %s", ReparentStepName(r));
+				}
+			}
+
+			if (s_reparentState3rd.done && s_reparentState1st.done)
+			{
+				EquipTrace("reparent: both skeletons done - window closed; collision re-enable countdown starts");
 				s_reparentPending = false;
 
 				// Reparent finished; the exclude pointers (off-hand 2H mesh, if any) are no longer needed.
@@ -1675,11 +1907,18 @@ namespace BarebonesVR
 					s_proxyWeaponCollisionDisabled = true;
 					s_proxyCollisionHandIsLeft = mainHandVRisLeft;
 					FreezeTrace("[gt] disabled HIGGS weapon collision (mainHandVRisLeft=%d) BEFORE proxy equip", mainHandVRisLeft ? 1 : 0);
+					EquipTrace("collision: HIGGS weapon collision DISABLED (VR %s hand) before proxy equip (now disabled=%d)",
+						mainHandVRisLeft ? "LEFT" : "RIGHT", higgsInterface->IsWeaponCollisionDisabled(mainHandVRisLeft) ? 1 : 0);
 				}
 
 				FreezeTrace("[gt] EquipProxyWeaponTask EquipItem before (proxy=%08X)", m_weaponFormId);
+				EquipTrace("EquipProxyWeaponTask EquipItem before (proxy=%08X slot=%s)", m_weaponFormId, mainHandIsLeftGameHand ? "LEFT" : "RIGHT");
 				CALL_MEMBER_FN(equipMan, EquipItem)(actor, weaponForm, nullptr, 1, mainSlot, true, false, false, nullptr);
 				FreezeTrace("[gt] EquipProxyWeaponTask EquipItem after");
+				{
+					TESForm* nowMain = actor->GetEquippedObject(mainHandIsLeftGameHand);
+					EquipTrace("EquipProxyWeaponTask EquipItem after (main hand now %08X)", nowMain ? nowMain->formID : 0);
+				}
 
 				// The freshly equipped shield mesh attaches to the SHIELD bone (off hand) for a
 				// frame or two. Start the per-frame re-parent so it is moved to the WEAPON bone the
@@ -1757,6 +1996,8 @@ namespace BarebonesVR
 				}
 			}
 
+			EquipTrace("PrepareAndEquip proxy=%08X count=%d wornRight=%d wornLeft=%d", weaponFormId, currentCount, wornRight ? 1 : 0, wornLeft ? 1 : 0);
+
 			// Apply the shield's mesh and name to the proxy weapon form now (before the deferred equip rebuild).
 			if (weapon)
 			{
@@ -1798,6 +2039,7 @@ namespace BarebonesVR
 			// Defer the equip to the next frame so the unequip above is processed first.
 			if (g_task)
 			{
+				EquipTrace("PrepareAndEquip: EquipProxyWeaponTask queued");
 				g_task->AddTask(new EquipProxyWeaponTask(actor->formID, weaponFormId, shieldModelPath, shieldName, meta));
 			}
 		}
@@ -1868,6 +2110,8 @@ namespace BarebonesVR
 				BaseExtraList* leftList = nullptr;
 				entryData->GetExtraWornBaseLists(&rightList, &leftList);
 				LOG_INFO("Weapon Unlocked VR: [inv] UnequipShieldFromOffHand armor=%08X wornRight=%d wornLeft=%d", m_armorFormId, rightList != nullptr, leftList != nullptr);
+				EquipTrace("UnequipShieldFromOffHand start armor=%08X wornRight=%d wornLeft=%d model='%s'",
+					m_armorFormId, rightList != nullptr, leftList != nullptr, m_shieldModelPath.c_str());
 
 				// Re-read the INI first so per-tier proxy damage (and other tunables) reflect any
 				// live edits on this very equip, then capture the shield's per-instance metadata
@@ -1930,6 +2174,7 @@ namespace BarebonesVR
 					// in the main hand. This unequips any stale proxy weapon now and equips the
 					// remodelled proxy next frame so its 3D rebuilds with the shield mesh.
 					PrepareAndEquipShieldWeaponToMainHand(actor, m_shieldModelPath, m_shieldName, meta);
+					EquipTrace("UnequipShieldFromOffHand done - convert scheduled (remove=%08X restore=%08X)", m_armorFormId, restoreFormId);
 				}
 				else
 				{
@@ -2598,6 +2843,12 @@ namespace BarebonesVR
 			// Detach the shield mesh we parked on the WEAPON bone so it doesn't linger as an orphan
 			// (with leftover collision) once the proxy is gone. Done on the HIGGS pre-physics thread.
 			s_detachReparentedMeshesPending = true;
+			s_pendingDetachMesh3rd = s_reparentedMesh3rd.m_pObject;
+			s_pendingDetachMesh1st = s_reparentedMesh1st.m_pObject;
+			s_reparentedMesh3rd = nullptr;
+			s_reparentedMesh1st = nullptr;
+			s_detachDelayRunsLeft = shieldDetachDelayFrames > 0 ? shieldDetachDelayFrames : 0;
+			EquipTrace("proxy unequipped (shield %08X) - detach of moved mesh scheduled in %d frame(s)", shieldFormId, s_detachDelayRunsLeft);
 
 			// The shield's enchantment was granted to the player as a constant-effect ability while
 			// the proxy was held; remove it now that the shield is being put away.
@@ -4143,7 +4394,8 @@ namespace BarebonesVR
 						higgsInterface->EnableWeaponCollision(mainHandVRisLeft);
 						s_proxyWeaponCollisionDisabled = false;
 						s_collisionReenabledForActiveShield = true;
-						LOG_INFO("Weapon Unlocked VR: [collision] re-enabled HIGGS weapon collision for proxy hand (settled, %d frames after reparent)", kCollisionReenableSettleFrames);
+						LOG_INFO("Weapon Unlocked VR: [collision] re-enabled HIGGS weapon collision for proxy hand (settled, %d frames after reparent)", shieldCollisionReenableFrames);
+						EquipTrace("collision: HIGGS weapon collision RE-ENABLED (VR %s hand) %d frames after reparent", mainHandVRisLeft ? "LEFT" : "RIGHT", shieldCollisionReenableFrames);
 					}
 				}
 				return;
@@ -4157,7 +4409,7 @@ namespace BarebonesVR
 				s_proxyWeaponCollisionDisabled = false;
 			}
 			s_collisionReenabledForActiveShield = false;
-			s_collisionReenableFramesLeft = kCollisionReenableSettleFrames;
+			s_collisionReenableFramesLeft = shieldCollisionReenableFrames;
 		}
 
 		// True for a two-handed melee weapon (greatsword/battleaxe/warhammer). These occupy both hand
@@ -4312,6 +4564,9 @@ namespace BarebonesVR
 			{
 				s_sceneTaskQueued = false;
 				if (s_traceFramesLeft > 0) FreezeTrace("[gt] ShieldSceneGraphTask run (detach + reparent on game thread)");
+				EquipTrace("ShieldSceneGraphTask run (reparentPending=%d detachPending=%d keptAlive=%u)",
+					s_reparentPending ? 1 : 0, s_detachReparentedMeshesPending ? 1 : 0, static_cast<unsigned>(s_removedNodes.size()));
+				PruneRemovedNodes();
 				ProcessPendingReparentDetach();
 				PollShieldReparent();
 			}
@@ -4397,6 +4652,7 @@ namespace BarebonesVR
 		// (render / 3D attach), not the physics step.
 		void OnHiggsPostVrikPostHiggs()
 		{
+			++s_equipFrame;
 			TickGrabEquip2HDrawMaintenance();
 			if (s_traceFramesLeft > 0)
 			{
@@ -5132,7 +5388,7 @@ namespace BarebonesVR
 		s_pendingShieldName.clear();
 		s_proxyWeaponCollisionDisabled = false;
 		s_collisionReenabledForActiveShield = false;
-		s_collisionReenableFramesLeft = kCollisionReenableSettleFrames;
+		s_collisionReenableFramesLeft = shieldCollisionReenableFrames;
 		s_lastOffHandWeaponFormId = 0;
 		s_lastOffHandWeaponName.clear();
 		s_lastOffHandIsSpell = false;
@@ -5151,6 +5407,9 @@ namespace BarebonesVR
 		s_reparentedMesh3rd = nullptr;
 		s_reparentedMesh1st = nullptr;
 		s_detachReparentedMeshesPending = false;
+		s_pendingDetachMesh3rd = nullptr;
+		s_pendingDetachMesh1st = nullptr;
+		s_detachDelayRunsLeft = 0;
 		s_reseatShieldPending = false;
 		s_reseatScheduled = false;
 		s_reparentExclude3rd = nullptr;

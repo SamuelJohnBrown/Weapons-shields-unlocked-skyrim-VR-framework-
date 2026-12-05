@@ -90,6 +90,11 @@ namespace BarebonesVR {
     int disableMoreHud = 1;
     int patchMoreHud = 1;
     int containerTrace = 0;
+    int equipTrace = 0;
+    int shieldReparentStableFrames = 3;
+    int shieldReparentTimeoutMs = 2000;
+    int shieldDetachDelayFrames = 3;
+    int shieldCollisionReenableFrames = 120;
 
     static int ParseIntOr(const std::string& s, int fallback)
     {
@@ -259,6 +264,17 @@ namespace BarebonesVR {
                         if (variableName == "SkipShieldModelSwap") { diagSkipShieldModelSwap = ParseIntOr(variableValueStr, diagSkipShieldModelSwap); }
                         else if (variableName == "Skip2HModelSwap") { diagSkip2HModelSwap = ParseIntOr(variableValueStr, diagSkip2HModelSwap); }
                         else if (variableName == "ContainerTrace") { containerTrace = ParseIntOr(variableValueStr, containerTrace); }
+                        else if (variableName == "EquipTrace") { equipTrace = ParseIntOr(variableValueStr, equipTrace); }
+                    }
+                    else if (currentSection == "ShieldReparent")
+                    {
+                        std::string variableName;
+                        std::string variableValueStr = GetConfigSettingsStringValue(line, variableName);
+
+                        if (variableName == "StableFrames") { shieldReparentStableFrames = ParseIntOr(variableValueStr, shieldReparentStableFrames); }
+                        else if (variableName == "TimeoutMs") { shieldReparentTimeoutMs = ParseIntOr(variableValueStr, shieldReparentTimeoutMs); }
+                        else if (variableName == "DetachDelayFrames") { shieldDetachDelayFrames = ParseIntOr(variableValueStr, shieldDetachDelayFrames); }
+                        else if (variableName == "CollisionReenableFrames") { shieldCollisionReenableFrames = ParseIntOr(variableValueStr, shieldCollisionReenableFrames); }
                     }
                     else if (currentSection == "Compatibility")
                     {
@@ -295,9 +311,9 @@ namespace BarebonesVR {
 		// re-interpreted as a format specifier.
 		_MESSAGE("%s", logBuffer);
 
-		// ContainerTrace: flush after every line so the log survives a hard crash. Flushes all CRT
+		// ContainerTrace / EquipTrace: flush after every line so the log survives a hard crash. Flushes all CRT
 		// output streams, including the IDebugLog file (common lib is linked into this DLL).
-		if (containerTrace)
+		if (containerTrace || equipTrace)
 		{
 			fflush(nullptr);
 		}
