@@ -5,6 +5,8 @@
 #include "ShoulderHolster.h"
 #include "WeaponThrowDetect.h"
 #include "config.h"
+#include "ControllerStateCache.h"
+#include "MenuSafety.h"
 #include "swapdropandholdreduxinterface001.h"
 
 #include "skse64/GameData.h"
@@ -30,6 +32,7 @@
 #include <cstring>
 #include <fstream>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 #include <Windows.h>
@@ -410,6 +413,18 @@ namespace BarebonesVR
 		// extra lists for many frames after a same-slot swap - freeing them causes UAF CTDs on the
 		// main thread (confirmed: crash in BSExtraDataList::GetExtraDataWithoutLocking on the original
 		// weapon form after convert logged worn=0 and RemoveItem).
+		//
+		// The original countDelta is remembered per (actor, item) so the restore gives back exactly
+		// what the player owned. Previously the restore always wrote 1, so a player carrying two or
+		// more copies of the weapon silently lost all but one. Not persisted in the co-save: after a
+		// reload with an entry still hidden, the restore falls back to 1 (the old behaviour).
+		std::unordered_map<UInt64, SInt32> s_softHiddenOriginalCounts;
+
+		UInt64 SoftHideKey(Actor* actor, TESForm* item)
+		{
+			return (static_cast<UInt64>(actor->formID) << 32) | static_cast<UInt64>(item->formID);
+		}
+
 		bool SoftHideInventoryEntry(Actor* actor, TESForm* item)
 		{
 			InventoryEntryData* entry = FindInventoryEntry(actor, item);
@@ -417,7 +432,11 @@ namespace BarebonesVR
 			{
 				return false;
 			}
+			const SInt32 originalCount = entry->countDelta;
+			s_softHiddenOriginalCounts[SoftHideKey(actor, item)] = originalCount;
 			entry->countDelta = 0;
+			LOG_TRACE("Weapon Unlocked VR: [inv] soft-hide %08X (saved countDelta=%d, menuOpen=%d)",
+				item->formID, originalCount, IsInventoryMutatingMenuOpen() ? 1 : 0);
 			return true;
 		}
 
@@ -428,7 +447,19 @@ namespace BarebonesVR
 			{
 				return false;
 			}
-			entry->countDelta = 1;
+			SInt32 restoreCount = 1;
+			const auto it = s_softHiddenOriginalCounts.find(SoftHideKey(actor, item));
+			if (it != s_softHiddenOriginalCounts.end())
+			{
+				if (it->second > 0)
+				{
+					restoreCount = it->second;
+				}
+				s_softHiddenOriginalCounts.erase(it);
+			}
+			entry->countDelta = restoreCount;
+			LOG_TRACE("Weapon Unlocked VR: [inv] soft-hide restore %08X (countDelta=%d, menuOpen=%d)",
+				item->formID, restoreCount, IsInventoryMutatingMenuOpen() ? 1 : 0);
 			return true;
 		}
 
@@ -979,6 +1010,7 @@ namespace BarebonesVR
 
 			virtual void Run() override
 			{
+				WUVR_DEFER_TASK_WHILE_INVENTORY_MENU_OPEN(UnequipWeaponTask);
 				if (m_framesLeft > 0)
 				{
 					--m_framesLeft;
@@ -1087,6 +1119,7 @@ namespace BarebonesVR
 
 			virtual void Run() override
 			{
+				WUVR_DEFER_TASK_WHILE_INVENTORY_MENU_OPEN(EquipProxyWeaponTask);
 				if (m_framesLeft > 0)
 				{
 					--m_framesLeft;
@@ -1405,6 +1438,7 @@ namespace BarebonesVR
 
 			virtual void Run() override
 			{
+				WUVR_DEFER_TASK_WHILE_INVENTORY_MENU_OPEN(ConvertInventoryTask);
 				TESForm* actorForm = LookupFormByID(m_actorFormId);
 				Actor* actor = actorForm ? DYNAMIC_CAST(actorForm, TESForm, Actor) : nullptr;
 				if (!actor)
@@ -1592,6 +1626,7 @@ namespace BarebonesVR
 
 			virtual void Run() override
 			{
+				WUVR_DEFER_TASK_WHILE_INVENTORY_MENU_OPEN(RestoreWeaponTask);
 				TESForm* actorForm = LookupFormByID(m_actorFormId);
 				Actor* actor = actorForm ? DYNAMIC_CAST(actorForm, TESForm, Actor) : nullptr;
 				if (!actor)
@@ -1716,6 +1751,7 @@ namespace BarebonesVR
 
 			virtual void Run() override
 			{
+				WUVR_DEFER_TASK_WHILE_INVENTORY_MENU_OPEN(DeferredEnchantRestoreTask);
 				if (m_framesLeft > 0)
 				{
 					--m_framesLeft;
@@ -1765,6 +1801,7 @@ namespace BarebonesVR
 
 			virtual void Run() override
 			{
+				WUVR_DEFER_TASK_WHILE_INVENTORY_MENU_OPEN(ProxyStowTask);
 				if (!m_w->pendingStow)
 				{
 					return;
@@ -2060,6 +2097,7 @@ namespace BarebonesVR
 
 			virtual void Run() override
 			{
+				WUVR_DEFER_TASK_WHILE_INVENTORY_MENU_OPEN(CleanupStrayProxyTask);
 				if (m_settleFramesLeft > 0)
 				{
 					--m_settleFramesLeft;
@@ -2517,21 +2555,10 @@ namespace BarebonesVR
 		bool GetOffhandControllerTrigger(bool isLeftVRController, bool& outTrigger)
 		{
 			outTrigger = false;
-			BSOpenVR* openVR = *g_openVR;
-			if (!openVR || !openVR->vrSystem)
-			{
-				return false;
-			}
-			vr_1_0_12::ETrackedControllerRole role = isLeftVRController
-				? vr_1_0_12::ETrackedControllerRole::TrackedControllerRole_LeftHand
-				: vr_1_0_12::ETrackedControllerRole::TrackedControllerRole_RightHand;
-			vr_1_0_12::TrackedDeviceIndex_t device = openVR->vrSystem->GetTrackedDeviceIndexForControllerRole(role);
-			if (device == vr_1_0_12::k_unTrackedDeviceIndexInvalid)
-			{
-				return false;
-			}
+			// Read the cached state the game itself polled (ControllerStateCache). Never call
+			// GetControllerState directly: it re-enters SkyUI-VR's hook -> Scaleform crash.
 			vr_1_0_12::VRControllerState_t state{};
-			if (!openVR->vrSystem->GetControllerState(device, &state, sizeof(state)))
+			if (!GetCachedControllerState(isLeftVRController, state))
 			{
 				return false;
 			}
@@ -2545,21 +2572,10 @@ namespace BarebonesVR
 		bool GetOffhandControllerGrip(bool isLeftVRController, bool& outGrip, float* outAxisX = nullptr, uint64_t* outButtons = nullptr)
 		{
 			outGrip = false;
-			BSOpenVR* openVR = *g_openVR;
-			if (!openVR || !openVR->vrSystem)
-			{
-				return false;
-			}
-			vr_1_0_12::ETrackedControllerRole role = isLeftVRController
-				? vr_1_0_12::ETrackedControllerRole::TrackedControllerRole_LeftHand
-				: vr_1_0_12::ETrackedControllerRole::TrackedControllerRole_RightHand;
-			vr_1_0_12::TrackedDeviceIndex_t device = openVR->vrSystem->GetTrackedDeviceIndexForControllerRole(role);
-			if (device == vr_1_0_12::k_unTrackedDeviceIndexInvalid)
-			{
-				return false;
-			}
+			// Read the cached state the game itself polled (ControllerStateCache). Never call
+			// GetControllerState directly: it re-enters SkyUI-VR's hook -> Scaleform crash.
 			vr_1_0_12::VRControllerState_t state{};
-			if (!openVR->vrSystem->GetControllerState(device, &state, sizeof(state)))
+			if (!GetCachedControllerState(isLeftVRController, state))
 			{
 				return false;
 			}
@@ -2689,61 +2705,10 @@ namespace BarebonesVR
 			return player->actorValueOwner.GetCurrent(kMagickaActorValue) >= cost;
 		}
 
-		// True when any interactive / input-capturing menu is open (container, chest, crafting station,
-		// inventory, magic, barter, dialogue, journal, map, message box, etc.).
-		//
-		// Why this matters: SkyUI-VR hooks OpenVR's GetControllerState and, while such a menu is up,
-		// forwards the controller state into the open Scaleform menu. Our own polling of
-		// GetControllerState re-enters that hook from a background job thread and crashes deep inside
-		// the menu UI (null deref in externalinterface / handleVRButtonUpdate).
-		//
-		// We check the actual menu stack by name (MenuManager::IsMenuOpen, a locked table lookup) rather
-		// than MenuManager's flag counters. The counter approach is unreliable in VR: the world stays
-		// live so crafting stations never set the pause-game flag, while other counters are non-zero
-		// during ordinary gameplay (always-open VR overlays) - which would wrongly block casting all the
-		// time. The explicit list below is every menu that takes over controller input and would route
-		// it through SkyUI; none of them are open during normal gameplay.
-		bool IsInputCapturingMenuOpen()
-		{
-			MenuManager* mm = MenuManager::GetSingleton();
-			UIStringHolder* strs = UIStringHolder::GetSingleton();
-			if (!mm || !strs)
-			{
-				return false;
-			}
-
-			BSFixedString* menus[] = {
-				&strs->containerMenu,
-				&strs->inventoryMenu,
-				&strs->magicMenu,
-				&strs->barterMenu,
-				&strs->giftMenu,
-				&strs->favoritesMenu,
-				&strs->craftingMenu,
-				&strs->dialogueMenu,
-				&strs->journalMenu,
-				&strs->bookMenu,
-				&strs->mapMenu,
-				&strs->statsMenu,
-				&strs->lockpickingMenu,
-				&strs->trainingMenu,
-				&strs->tweenMenu,
-				&strs->sleepWaitMenu,
-				&strs->levelUpMenu,
-				&strs->quantityMenu,
-				&strs->messageBoxMenu,
-				&strs->raceSexMenu,
-			};
-
-			for (BSFixedString* name : menus)
-			{
-				if (mm->IsMenuOpen(name))
-				{
-					return true;
-				}
-			}
-			return false;
-		}
+		// IsInputCapturingMenuOpen() now lives in MenuSafety.cpp (shared with the shoulder holster).
+		// It is a backup guard only: the crash it was added for (SkyUI-VR re-entry via our own
+		// GetControllerState polling) is fixed by ControllerStateCache, so it no longer matters
+		// whether the menu list is complete or a menu opens between the check and the read.
 
 		void UpdateManualOffhand2HCasting()
 		{

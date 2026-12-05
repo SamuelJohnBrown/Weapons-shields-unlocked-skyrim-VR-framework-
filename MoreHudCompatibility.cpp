@@ -132,6 +132,12 @@ namespace BarebonesVR
 
 		void TryPatchLoadedMoreHud()
 		{
+			// [Compatibility] PatchMoreHUD = 0 skips the byte patch (the patch itself is unchanged).
+			if (patchMoreHud == 0)
+			{
+				return;
+			}
+
 			HMODULE moreHudModule = GetModuleHandleA(kMoreHudDllName);
 			if (!moreHudModule)
 			{

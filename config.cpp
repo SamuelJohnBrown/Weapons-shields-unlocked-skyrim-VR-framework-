@@ -1,5 +1,7 @@
 #include "config.h"
 
+#include <cstdio>
+
 namespace BarebonesVR {
 		
 	int logging = 0;
@@ -86,6 +88,8 @@ namespace BarebonesVR {
     int diagSkipShieldModelSwap = 0;
     int diagSkip2HModelSwap = 0;
     int disableMoreHud = 1;
+    int patchMoreHud = 1;
+    int containerTrace = 0;
 
     static int ParseIntOr(const std::string& s, int fallback)
     {
@@ -254,6 +258,7 @@ namespace BarebonesVR {
 
                         if (variableName == "SkipShieldModelSwap") { diagSkipShieldModelSwap = ParseIntOr(variableValueStr, diagSkipShieldModelSwap); }
                         else if (variableName == "Skip2HModelSwap") { diagSkip2HModelSwap = ParseIntOr(variableValueStr, diagSkip2HModelSwap); }
+                        else if (variableName == "ContainerTrace") { containerTrace = ParseIntOr(variableValueStr, containerTrace); }
                     }
                     else if (currentSection == "Compatibility")
                     {
@@ -261,6 +266,7 @@ namespace BarebonesVR {
                         std::string variableValueStr = GetConfigSettingsStringValue(line, variableName);
 
                         if (variableName == "DisableMoreHUD") { disableMoreHud = ParseIntOr(variableValueStr, disableMoreHud); }
+                        else if (variableName == "PatchMoreHUD") { patchMoreHud = ParseIntOr(variableValueStr, patchMoreHud); }
                     }
                 } 
             }
@@ -279,11 +285,22 @@ namespace BarebonesVR {
 		va_list args;
 		char logBuffer[4096];
 
+		// _TRUNCATE: an over-long line is cut off instead of invoking the invalid-parameter handler
+		// (vsprintf_s aborts the game on overflow).
 		va_start(args, fmt);
-		vsprintf_s(logBuffer, sizeof(logBuffer), fmt, args);
+		_vsnprintf_s(logBuffer, sizeof(logBuffer), _TRUNCATE, fmt, args);
 		va_end(args);
 
-		_MESSAGE(logBuffer);
+		// Pass the text as an argument, not as the format: a '%' inside a logged name must not be
+		// re-interpreted as a format specifier.
+		_MESSAGE("%s", logBuffer);
+
+		// ContainerTrace: flush after every line so the log survives a hard crash. Flushes all CRT
+		// output streams, including the IDebugLog file (common lib is linked into this DLL).
+		if (containerTrace)
+		{
+			fflush(nullptr);
+		}
 	}
 
 }

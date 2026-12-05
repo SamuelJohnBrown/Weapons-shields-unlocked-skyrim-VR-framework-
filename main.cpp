@@ -10,6 +10,8 @@
 #include "ShieldMainHandLog.h"
 #include "2hWeaponsEitherHand.h"
 #include "MoreHudCompatibility.h"
+#include "ControllerStateCache.h"
+#include "MenuSafety.h"
 #include "swapdropandholdreduxinterface001.h"
 
 #include "skse64_common/BranchTrampoline.h"
@@ -160,6 +162,7 @@ namespace BarebonesVR
 				else if (msg->type == SKSEMessagingInterface::kMessage_DataLoaded)
 				{
 					BarebonesVR::loadConfig();
+					BarebonesVR::RegisterMenuSafety();
 
 					// NEW SKSEVR feature: trampoline interface object from QueryInterface() - Use SKSE existing process code memory pool - allow Skyrim to run without ASLR
 					if (BarebonesVR::g_trampolineInterface)
@@ -303,6 +306,10 @@ namespace BarebonesVR
 				_MESSAGE("[CRITICAL] Couldn't get SKSE VR interface. You probably have an outdated SKSE version.");
 				return false;
 			}
+
+			// Cache controller state from SKSEVR's listener instead of polling GetControllerState
+			// ourselves (polling re-entered SkyUI-VR's hook and crashed inside Scaleform).
+			BarebonesVR::RegisterControllerStateCache(g_vrInterface, g_pluginHandle);
 
 			// Co-save serialization: lets the original shield a proxy stands in for persist across a
 			// hard load (save -> desktop -> reload) so it isn't lost when the stray proxy is cleaned up.
