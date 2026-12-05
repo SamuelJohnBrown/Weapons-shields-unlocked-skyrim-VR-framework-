@@ -1,6 +1,7 @@
 #include "WeaponThrowDetect.h"
 
 #include "config.h"
+#include "MenuSafety.h"
 #include "Engine.h"
 #include "ShoulderHolster.h"
 #include "ShieldMainHandLog.h"
@@ -207,6 +208,16 @@ namespace BarebonesVR
 			{
 				return;
 			}
+
+			// The restore below calls AddItem/RemoveItem/EquipItem. Never do that while a container /
+			// barter / gift / inventory menu holds pointers into the player's inventory: keep the
+			// pending restore and let it fire on the first poll after the menu closes.
+			if (IsInventoryMutatingMenuOpen())
+			{
+				TraceInventoryTask("PollPendingThrowProxyRestore", true);
+				return;
+			}
+			TraceInventoryTask("PollPendingThrowProxyRestore", false);
 
 			const UInt32 proxyFormId = s_pendingThrowRestore.proxyFormId;
 			const UInt32 actorFormId = s_pendingThrowRestore.actorFormId;

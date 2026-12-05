@@ -126,6 +126,13 @@ namespace BarebonesVR {
 
 	// When 1 (default), disable moreHUD while our 2H proxy system is active (FalseEdgeVR absent).
 	extern int disableMoreHud;
+	// When 1 (default), apply the moreHUD runtime null-guard byte patch if moreHUD is already loaded
+	// (only when DisableMoreHUD = 1 and FalseEdgeVR is absent). [Compatibility] PatchMoreHUD.
+	extern int patchMoreHud;
+
+	// [Diagnostics] ContainerTrace: 1 = log [menu] open/close, [inv] inventory task runs/deferrals
+	// with menuOpen, and the first [ctl] controller-cache updates; flushes the log after every line.
+	extern int containerTrace;
 
 	void loadConfig();
 	
@@ -141,6 +148,8 @@ namespace BarebonesVR {
 #define LOG(fmt, ...) Log(LOGLEVEL_WARN, fmt, ##__VA_ARGS__)
 #define LOG_ERR(fmt, ...) Log(LOGLEVEL_ERR, fmt, ##__VA_ARGS__)
 #define LOG_INFO(fmt, ...) Log(LOGLEVEL_INFO, fmt, ##__VA_ARGS__)
+// ContainerTrace lines: written whenever [Diagnostics] ContainerTrace = 1, regardless of Logging.
+#define LOG_TRACE(fmt, ...) do { if (containerTrace) Log(LOGLEVEL_ERR, fmt, ##__VA_ARGS__); } while (0)
 
 
 }

@@ -1,6 +1,8 @@
 #include "ShieldMainHandLog.h"
 
 #include "config.h"
+#include "ControllerStateCache.h"
+#include "MenuSafety.h"
 #include "Engine.h"
 #include "spellwheelinterface001.h"
 #include "HandEquipIntent.h"
@@ -427,24 +429,10 @@ namespace BarebonesVR
 		{
 			outTrigger = false;
 
-			BSOpenVR* openVR = *g_openVR;
-			if (!openVR || !openVR->vrSystem)
-			{
-				return false;
-			}
-
-			vr_1_0_12::ETrackedControllerRole role = isLeftVRController
-				? vr_1_0_12::ETrackedControllerRole::TrackedControllerRole_LeftHand
-				: vr_1_0_12::ETrackedControllerRole::TrackedControllerRole_RightHand;
-
-			vr_1_0_12::TrackedDeviceIndex_t device = openVR->vrSystem->GetTrackedDeviceIndexForControllerRole(role);
-			if (device == vr_1_0_12::k_unTrackedDeviceIndexInvalid)
-			{
-				return false;
-			}
-
+			// Read the cached state the game itself polled (ControllerStateCache). Never call
+			// GetControllerState directly: it re-enters SkyUI-VR's hook -> Scaleform crash.
 			vr_1_0_12::VRControllerState_t state{};
-			if (!openVR->vrSystem->GetControllerState(device, &state, sizeof(state)))
+			if (!GetCachedControllerState(isLeftVRController, state))
 			{
 				return false;
 			}
@@ -462,24 +450,10 @@ namespace BarebonesVR
 		{
 			outDown = false;
 
-			BSOpenVR* openVR = *g_openVR;
-			if (!openVR || !openVR->vrSystem)
-			{
-				return false;
-			}
-
-			vr_1_0_12::ETrackedControllerRole role = isLeftVRController
-				? vr_1_0_12::ETrackedControllerRole::TrackedControllerRole_LeftHand
-				: vr_1_0_12::ETrackedControllerRole::TrackedControllerRole_RightHand;
-
-			vr_1_0_12::TrackedDeviceIndex_t device = openVR->vrSystem->GetTrackedDeviceIndexForControllerRole(role);
-			if (device == vr_1_0_12::k_unTrackedDeviceIndexInvalid)
-			{
-				return false;
-			}
-
+			// Read the cached state the game itself polled (ControllerStateCache). Never call
+			// GetControllerState directly: it re-enters SkyUI-VR's hook -> Scaleform crash.
 			vr_1_0_12::VRControllerState_t state{};
-			if (!openVR->vrSystem->GetControllerState(device, &state, sizeof(state)))
+			if (!GetCachedControllerState(isLeftVRController, state))
 			{
 				return false;
 			}
@@ -1643,6 +1617,7 @@ namespace BarebonesVR
 
 			virtual void Run() override
 			{
+				WUVR_DEFER_TASK_WHILE_INVENTORY_MENU_OPEN(EquipProxyWeaponTask);
 				TESForm* actorForm = LookupFormByID(m_actorFormId);
 				Actor* actor = actorForm ? DYNAMIC_CAST(actorForm, TESForm, Actor) : nullptr;
 				if (!actor)
@@ -1848,6 +1823,7 @@ namespace BarebonesVR
 
 			virtual void Run() override
 			{
+				WUVR_DEFER_TASK_WHILE_INVENTORY_MENU_OPEN(UnequipShieldFromOffHandTask);
 				TESForm* actorForm = LookupFormByID(m_actorFormId);
 				Actor* actor = actorForm ? DYNAMIC_CAST(actorForm, TESForm, Actor) : nullptr;
 				if (!actor)
@@ -2014,6 +1990,7 @@ namespace BarebonesVR
 
 			virtual void Run() override
 			{
+				WUVR_DEFER_TASK_WHILE_INVENTORY_MENU_OPEN(ConvertShieldInventoryTask);
 				TESForm* actorForm = LookupFormByID(m_actorFormId);
 				Actor* actor = actorForm ? DYNAMIC_CAST(actorForm, TESForm, Actor) : nullptr;
 				if (!actor)
@@ -2124,6 +2101,7 @@ namespace BarebonesVR
 
 			virtual void Run() override
 			{
+				WUVR_DEFER_TASK_WHILE_INVENTORY_MENU_OPEN(RestoreShieldTask);
 				TESForm* actorForm = LookupFormByID(m_actorFormId);
 				Actor* actor = actorForm ? DYNAMIC_CAST(actorForm, TESForm, Actor) : nullptr;
 				if (!actor)
@@ -2236,6 +2214,7 @@ namespace BarebonesVR
 
 			virtual void Run() override
 			{
+				WUVR_DEFER_TASK_WHILE_INVENTORY_MENU_OPEN(EquipWeaponToHandTask);
 				if (m_framesLeft > 0)
 				{
 					--m_framesLeft;
@@ -2501,6 +2480,7 @@ namespace BarebonesVR
 
 			virtual void Run() override
 			{
+				WUVR_DEFER_TASK_WHILE_INVENTORY_MENU_OPEN(CleanupStrayProxyTask);
 				if (m_settleFramesLeft > 0)
 				{
 					--m_settleFramesLeft;
@@ -2647,6 +2627,7 @@ namespace BarebonesVR
 
 			virtual void Run() override
 			{
+				WUVR_DEFER_TASK_WHILE_INVENTORY_MENU_OPEN(ProxyStowTask);
 				if (!s_pendingProxyStow)
 				{
 					// A shield switch took over; nothing to stow.
@@ -2730,6 +2711,7 @@ namespace BarebonesVR
 
 			virtual void Run() override
 			{
+				WUVR_DEFER_TASK_WHILE_INVENTORY_MENU_OPEN(ThrowCatchRedirectTask);
 				if (m_framesLeft > 0)
 				{
 					--m_framesLeft;
@@ -2832,6 +2814,7 @@ namespace BarebonesVR
 
 			virtual void Run() override
 			{
+				WUVR_DEFER_TASK_WHILE_INVENTORY_MENU_OPEN(ReseatShieldToMainHandTask);
 				TESForm* actorForm = LookupFormByID(m_actorFormId);
 				Actor* actor = actorForm ? DYNAMIC_CAST(actorForm, TESForm, Actor) : nullptr;
 				if (!actor || s_activeShieldFormId == 0)

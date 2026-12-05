@@ -1,6 +1,8 @@
 #include "ShoulderHolster.h"
 
 #include "config.h"
+#include "ControllerStateCache.h"
+#include "MenuSafety.h"
 #include "2hWeaponsEitherHand.h"
 #include "ShieldMainHandLog.h"
 #include "HandEquipIntent.h"
@@ -81,23 +83,10 @@ namespace BarebonesVR
 		{
 			outTrigger = false;
 
-			BSOpenVR* openVR = *g_openVR;
-			if (!openVR || !openVR->vrSystem)
-			{
-				return false;
-			}
-
-			vr_1_0_12::ETrackedControllerRole role = isLeftVRController
-				? vr_1_0_12::ETrackedControllerRole::TrackedControllerRole_LeftHand
-				: vr_1_0_12::ETrackedControllerRole::TrackedControllerRole_RightHand;
-			vr_1_0_12::TrackedDeviceIndex_t device = openVR->vrSystem->GetTrackedDeviceIndexForControllerRole(role);
-			if (device == vr_1_0_12::k_unTrackedDeviceIndexInvalid)
-			{
-				return false;
-			}
-
+			// Read the cached state the game itself polled (ControllerStateCache). Never call
+			// GetControllerState directly: it re-enters SkyUI-VR's hook -> Scaleform crash.
 			vr_1_0_12::VRControllerState_t state{};
-			if (!openVR->vrSystem->GetControllerState(device, &state, sizeof(state)))
+			if (!GetCachedControllerState(isLeftVRController, state))
 			{
 				return false;
 			}
@@ -470,6 +459,7 @@ namespace BarebonesVR
 
 			virtual void Run() override
 			{
+				WUVR_DEFER_TASK_WHILE_INVENTORY_MENU_OPEN(ShoulderHolsterUnequipTask);
 				PlayerCharacter* player = *g_thePlayer;
 				if (!player)
 				{
@@ -561,6 +551,7 @@ namespace BarebonesVR
 
 			virtual void Run() override
 			{
+				WUVR_DEFER_TASK_WHILE_INVENTORY_MENU_OPEN(ShoulderHolsterRealShieldTask);
 				PlayerCharacter* player = *g_thePlayer;
 				if (!player)
 				{
@@ -688,6 +679,7 @@ namespace BarebonesVR
 
 			virtual void Run() override
 			{
+				WUVR_DEFER_TASK_WHILE_INVENTORY_MENU_OPEN(ShoulderHolsterRealRangedTask);
 				PlayerCharacter* player = *g_thePlayer;
 				if (!player)
 				{
@@ -936,6 +928,7 @@ namespace BarebonesVR
 
 			virtual void Run() override
 			{
+				WUVR_DEFER_TASK_WHILE_INVENTORY_MENU_OPEN(ShoulderHolsterDrawTask);
 				PlayerCharacter* player = *g_thePlayer;
 				if (!player)
 				{
@@ -1303,6 +1296,15 @@ namespace BarebonesVR
 
 		PlayerCharacter* player = *g_thePlayer;
 		if (!player)
+		{
+			s_leftGameHand.currentZone = 0;
+			s_rightGameHand.currentZone = 0;
+			return;
+		}
+
+		// Backup guard: no holster zone feedback (controller reads, haptics, holster/draw tasks) while
+		// a menu has taken over controller input. Controller reads already come from the cache.
+		if (IsInputCapturingMenuOpen())
 		{
 			s_leftGameHand.currentZone = 0;
 			s_rightGameHand.currentZone = 0;
