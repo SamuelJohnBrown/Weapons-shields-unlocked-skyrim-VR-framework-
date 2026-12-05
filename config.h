@@ -19,8 +19,9 @@
 
 namespace BarebonesVR {
 
-	const UInt32 MOD_VERSION = 0x10000;
-	const std::string MOD_VERSION_STR = "1.0.0";
+	// major << 16 | minor << 8 | patch
+	const UInt32 MOD_VERSION = 0x010201;
+	const std::string MOD_VERSION_STR = "1.2.1";
 	extern int leftHandedMode;
 
 	extern int logging;
@@ -133,6 +134,16 @@ namespace BarebonesVR {
 	// [Diagnostics] ContainerTrace: 1 = log [menu] open/close, [inv] inventory task runs/deferrals
 	// with menuOpen, and the first [ctl] controller-cache updates; flushes the log after every line.
 	extern int containerTrace;
+
+	// [Diagnostics] EquipTrace: 1 = log every step of the shield -> main-hand equip chain ([equip]
+	// lines with frame number, thread id and node pointers); flushes the log after every line.
+	extern int equipTrace;
+
+	// [ShieldReparent] timing for moving the proxy shield mesh from the SHIELD bone to the WEAPON bone.
+	extern int shieldReparentStableFrames;   // frames the new mesh must sit unchanged on SHIELD before we move it
+	extern int shieldReparentTimeoutMs;      // give up (cleanly) if the mesh never settles within this
+	extern int shieldDetachDelayFrames;      // frames to wait after a proxy unequip before detaching our moved mesh
+	extern int shieldCollisionReenableFrames;// frames after the reparent before HIGGS weapon collision comes back
 
 	void loadConfig();
 	
